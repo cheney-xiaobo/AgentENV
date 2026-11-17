@@ -1023,12 +1023,19 @@ where
         sandbox_id: SandboxId,
         previous_state: SandboxState,
     ) -> Result<()> {
-        let (handle, removed_route) = self.detach_sandbox_handle_and_route(&sandbox_id).await;
+        let _p_total = crate::observability::stage_probe::StageProbe::start("delete.total", "");
+        let (handle, removed_route) = {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.detach", "");
+            self.detach_sandbox_handle_and_route(&sandbox_id).await
+        };
 
         // If the sandbox is still in memory, attempt to stop it.
         if let Some(handle) = handle {
             let stop_result = {
-                let mut sandbox = handle.lock().await;
+                let mut sandbox = {
+                    let _p = crate::observability::stage_probe::StageProbe::start("delete.lock", "");
+                    handle.lock().await
+                };
                 sandbox.stop().await
             };
 
@@ -1049,7 +1056,10 @@ where
         }
 
         // Now the sandbox is successfully stopped, remove its metadata.
-        let metadata = self.store.remove(&sandbox_id).await?;
+        let metadata = {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.store_remove", "");
+            self.store.remove(&sandbox_id).await?
+        };
         if let Some(metadata) = metadata {
             self.publish_sandbox_event(
                 SandboxLifecycleEventType::Delete,
@@ -1057,11 +1067,11 @@ where
                 metadata.resources,
             );
         }
-        if let Err(err) = self
-            .persister
-            .delete_record_and_artifacts(&sandbox_id)
-            .await
-        {
+        let persist_result = {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.persist", "");
+            self.persister.delete_record_and_artifacts(&sandbox_id).await
+        };
+        if let Err(err) = persist_result {
             warn!(error = ?err, "failed to delete persisted sandbox state");
         }
         self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
@@ -1474,9 +1484,19 @@ where
         self: &Arc<Self>,
         sandbox_id: SandboxId,
     ) -> Result<SnapshotCaptureResult> {
+        self.capture_snapshot_with_direct(sandbox_id, None).await
+    }
+
+    /// Capture a snapshot, optionally mirroring the memory layer directly
+    /// into its final backend path.
+    pub async fn capture_snapshot_with_direct(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        direct: Option<std::path::PathBuf>,
+    ) -> Result<SnapshotCaptureResult> {
         let this = Arc::clone(self);
         self.run_cancellation_safe("snapshot", sandbox_id, async move {
-            this.capture_snapshot_inner(sandbox_id).await
+            this.capture_snapshot_inner(sandbox_id, direct).await
         })
         .await
     }
@@ -1489,6 +1509,7 @@ where
     async fn capture_snapshot_inner(
         self: Arc<Self>,
         sandbox_id: SandboxId,
+        direct: Option<std::path::PathBuf>,
     ) -> Result<SnapshotCaptureResult> {
         self.ensure_accepting_lifecycle_operations()?;
 
@@ -1528,7 +1549,7 @@ where
         // snapshot() (pause→capture→resume); Paused uses snapshot_no_resume()
         // so the source stays paused throughout capture.
         let snapshot_result = self
-            .capture_snapshot_from_running_or_paused(&sandbox_id, original_state)
+            .capture_snapshot_from_running_or_paused(&sandbox_id, original_state, direct)
             .await;
 
         // For Running sandboxes, acquire the live handle for rollback/stop on
@@ -1626,6 +1647,7 @@ where
         self: &Arc<Self>,
         sandbox_id: &SandboxId,
         original_state: SandboxState,
+        direct: Option<std::path::PathBuf>,
     ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         if original_state == SandboxState::Paused {
             return self.capture_snapshot_from_paused_state(sandbox_id).await;
@@ -1641,7 +1663,7 @@ where
             )));
         };
         let mut sandbox = handle.lock().await;
-        sandbox.snapshot().await
+        sandbox.snapshot(direct).await
     }
 
     /// Build a [`CapturedSandboxSnapshot`] from the persisted paused state

@@ -173,6 +173,16 @@ pub trait SnapshotRepository: Send + Sync {
         id: &SnapshotId,
         reason: TemplateBuildErrorReason,
     ) -> RepositoryResult<()>;
+
+    /// Final path of the memory layer when capture writes it directly to
+    /// the backend. `None` means this backend does not support direct
+    /// publish and capture must keep the local artifact.
+    fn direct_publish_layer_path(&self, _id: &SnapshotId) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Best-effort cleanup of a direct-publish path after a failed capture.
+    fn cleanup_direct_publish(&self, _id: &SnapshotId) {}
 }
 
 #[async_trait]

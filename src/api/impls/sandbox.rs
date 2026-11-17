@@ -1232,10 +1232,28 @@ impl Sandboxes<()> for ApiImpl {
             }
         };
 
-        let capture = match timer
-            .time("capture", self.orchestrator.capture_snapshot(sandbox_id))
-            .await
+        let snapshot_id = SnapshotId::generate();
+        let direct_target = if ConfigManager::global_config().memory_snapshot.mirror_enable
+            && ConfigManager::global_config().memory_snapshot.compression_enabled
         {
+            self.snapshot_manager
+                .direct_publish_layer_path(store, &snapshot_id)
+        } else {
+            None
+        };
+
+        let capture_result = timer
+            .time(
+                "capture",
+                self.orchestrator
+                    .capture_snapshot_with_direct(sandbox_id, direct_target.clone()),
+            )
+            .await;
+        if capture_result.is_err() && direct_target.is_some() {
+            self.snapshot_manager
+                .cleanup_direct_publish(store, &snapshot_id);
+        }
+        let capture = match capture_result {
             Ok(capture) => capture,
             Err(OrchestratorError::SandboxNotFound(id)) => {
                 return Ok(SandboxesSandboxIdSnapshotsPostResponse::Status404_NotFound(
@@ -1265,7 +1283,7 @@ impl Sandboxes<()> for ApiImpl {
                 self.snapshot_manager.publish_captured_from(
                     store,
                     SnapshotPublishMetadata {
-                        id: SnapshotId::generate(),
+                        id: snapshot_id.clone(),
                         alias: alias.clone(),
                         source: SnapshotPublishSource::Sandbox {
                             source_sandbox_id: capture.metadata.id.to_string(),

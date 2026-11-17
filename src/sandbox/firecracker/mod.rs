@@ -9,6 +9,7 @@ mod connector;
 mod factory;
 mod instance;
 mod manifest;
+mod mirror;
 mod mmds;
 mod overlaybd_snapshot;
 mod pool;

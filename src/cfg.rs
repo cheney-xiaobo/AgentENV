@@ -472,6 +472,17 @@ pub struct MemorySnapshotConfig {
     /// memory layer. 1 = sequential (identical output layout at any value).
     #[config(default = 1)]
     pub compression_workers: usize,
+    /// Stream the memory layer to the shared filesystem during capture
+    /// (mirror-on-write). Default off.
+    #[config(default = false)]
+    pub mirror_enable: bool,
+    /// Bounded mirror queue depth, in write batches.
+    #[config(default = 4)]
+    pub mirror_queue_depth: usize,
+    /// fsync the mirrored file after the pusher drains. Default false,
+    /// matching the existing publish copy path.
+    #[config(default = false)]
+    pub mirror_fsync: bool,
     #[config(nested)]
     pub background_download: MemorySnapshotBackgroundDownloadConfig,
 }

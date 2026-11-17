@@ -1055,6 +1055,7 @@ async fn compact_read_chunk(
     writer: &dyn CompactWriter,
     chunk: CompactChunk,
 ) -> Result<PreparedCompactChunk> {
+    let _t_read = std::time::Instant::now();
     let mut buffer = writer.alloc_buffer().await?;
     let buffer_slice = buffer.as_mut().as_mut();
     let mut buffer_offset = 0usize;
@@ -1092,6 +1093,7 @@ async fn compact_read_chunk(
         buffer_offset += entry.len;
     }
 
+    crate::compact_metrics::add_read(_t_read.elapsed());
     Ok(PreparedCompactChunk {
         order: chunk.order,
         destination_offset: chunk.dest_moffset * ALIGNMENT,

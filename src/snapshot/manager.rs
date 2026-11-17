@@ -89,6 +89,20 @@ impl SnapshotManager {
     pub fn shared_fs_enabled(&self) -> bool {
         self.shared_fs.is_some()
     }
+
+    /// Direct-publish target for a memory layer, if the backend supports it.
+    pub fn direct_publish_layer_path(
+        &self,
+        store: SnapshotStore,
+        id: &SnapshotId,
+    ) -> Option<std::path::PathBuf> {
+        self.resolve_repository(store).direct_publish_layer_path(id)
+    }
+
+    /// Clean up a partially written direct-publish path.
+    pub fn cleanup_direct_publish(&self, store: SnapshotStore, id: &SnapshotId) {
+        self.resolve_repository(store).cleanup_direct_publish(id);
+    }
 }
 
 impl SnapshotManager {

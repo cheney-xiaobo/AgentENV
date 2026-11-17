@@ -237,7 +237,10 @@ pub trait SandboxBackend: Send + 'static {
     /// [`SandboxCaptureError::Terminal`] indicates snapshot capture mutated the live
     /// runtime before failing, so callers must not keep treating the sandbox
     /// as safely runnable.
-    async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot>;
+    async fn snapshot(
+        &mut self,
+        direct: Option<std::path::PathBuf>,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot>;
 
     /// Capture a persistent snapshot from a sandbox without changing its run
     /// state at the end.
@@ -253,8 +256,11 @@ pub trait SandboxBackend: Send + 'static {
     /// [`SandboxCaptureError::Terminal`] indicates snapshot capture mutated
     /// the live runtime before failing, so callers must not keep treating
     /// the sandbox as safely runnable.
-    async fn snapshot_no_resume(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
-        self.snapshot().await
+    async fn snapshot_no_resume(
+        &mut self,
+        direct: Option<std::path::PathBuf>,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+        self.snapshot(direct).await
     }
 
     /// Fork this running sandbox into ready child backends.

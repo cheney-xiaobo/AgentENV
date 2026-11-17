@@ -313,7 +313,7 @@ impl SandboxBackend for FirecrackerSandbox {
         artifact_root: Option<&Path>,
     ) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>> {
         let pause_result = match artifact_root {
-            Some(artifact_root) => FirecrackerSandbox::pause_to_dir(self, artifact_root)
+            Some(artifact_root) => FirecrackerSandbox::pause_to_dir(self, artifact_root, None)
                 .await
                 .map(|(snapshot_config, _)| snapshot_config),
             None => FirecrackerSandbox::pause(self).await,
@@ -336,14 +336,17 @@ impl SandboxBackend for FirecrackerSandbox {
         Ok(Arc::new(FirecrackerPausedState::new(snapshot_config)))
     }
 
-    async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+    async fn snapshot(
+        &mut self,
+        direct: Option<PathBuf>,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         let live_snapshot_root = self
             .live_snapshot_root()
             .await
             .map_err(SandboxCaptureError::from)?;
         let snapshot_dir = live_snapshot_root.path().join(Uuid::now_v7().to_string());
 
-        let (_, manifest) = match self.pause_to_dir(&snapshot_dir).await {
+        let (_, manifest) = match self.pause_to_dir(&snapshot_dir, direct).await {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 let snapshot_err = SandboxCaptureError::from(err);
@@ -376,7 +379,10 @@ impl SandboxBackend for FirecrackerSandbox {
     /// VM paused. For a `Running` sandbox, the implementation falls back to
     /// the standard [`snapshot`](Self::snapshot) behavior (pause→capture→resume)
     /// so it remains safe to call from a running source.
-    async fn snapshot_no_resume(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+    async fn snapshot_no_resume(
+        &mut self,
+        direct: Option<PathBuf>,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         // If the microVM is currently paused, we capture directly without
         // any resume at the end so the source stays paused.
         let live_snapshot_root = self
@@ -385,7 +391,7 @@ impl SandboxBackend for FirecrackerSandbox {
             .map_err(SandboxCaptureError::from)?;
         let snapshot_dir = live_snapshot_root.path().join(Uuid::now_v7().to_string());
 
-        let (_, manifest) = match self.pause_to_dir(&snapshot_dir).await {
+        let (_, manifest) = match self.pause_to_dir(&snapshot_dir, direct).await {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 let snapshot_err = SandboxCaptureError::from(err);
@@ -732,7 +738,7 @@ impl FirecrackerSandbox {
         snapshot_root.prepare().await?;
         let snapshot_dir = snapshot_root.path().join(Uuid::now_v7().to_string());
 
-        let (mut snapshot, _) = self.pause_to_dir(&snapshot_dir).await?;
+        let (mut snapshot, _) = self.pause_to_dir(&snapshot_dir, None).await?;
         snapshot.managed_snapshot_root = Some(snapshot_root);
 
         Ok(snapshot)
@@ -743,6 +749,7 @@ impl FirecrackerSandbox {
     pub async fn pause_to_dir(
         &mut self,
         snapshot_dir: &Path,
+        direct: Option<PathBuf>,
     ) -> Result<(FirecrackerSnapshotConfig, FirecrackerSnapshotManifest)> {
         debug!(snapshot_dir = %snapshot_dir.display(), "pausing sandbox");
         self.fc_instance.pause().await?;
@@ -751,7 +758,7 @@ impl FirecrackerSandbox {
             .await
             .with_context(|| format!("create snapshot dir {}", snapshot_dir.display()))?;
 
-        let snapshot_result = self.snapshot_to_dir(snapshot_dir).await;
+        let snapshot_result = self.snapshot_to_dir(snapshot_dir, direct.as_deref()).await;
         match snapshot_result {
             Ok(snapshot) => Ok(snapshot),
             Err(err) => {
@@ -764,13 +771,14 @@ impl FirecrackerSandbox {
     async fn snapshot_to_dir(
         &self,
         snapshot_dir: &Path,
+        direct: Option<&Path>,
     ) -> Result<(FirecrackerSnapshotConfig, FirecrackerSnapshotManifest)> {
         let vm_state_path = snapshot_dir.join(VM_STATE_FILE_NAME);
         let memory_output = OverlaybdCompactOutput::from_memory_snapshot_config(
             &ConfigManager::global_config().memory_snapshot,
         );
-        let (mem_layer_path, mem_virtual_size) = self
-            .snapshot_memory_to_overlaybd(&vm_state_path, snapshot_dir, memory_output)
+        let (mem_layer_path, mem_virtual_size, mirror_outcome) = self
+            .snapshot_memory_to_overlaybd(&vm_state_path, snapshot_dir, memory_output, direct)
             .await?;
 
         // Build the memory image config: collect parent layers, make runtime
@@ -782,9 +790,22 @@ impl FirecrackerSandbox {
             }
             LaunchMode::Fresh(_) => None,
         };
+        let (layer_path_for_config, descriptor) = match &mirror_outcome {
+            Some(outcome) if outcome.digest.is_some() => (
+                direct
+                    .map(|path| path.to_path_buf())
+                    .unwrap_or_else(|| mem_layer_path.clone()),
+                Some(overlaybd::LayerDescriptor {
+                    digest: outcome.digest.clone().unwrap(),
+                    size: outcome.size,
+                }),
+            ),
+            _ => (mem_layer_path.clone(), None),
+        };
         let mem_image_config = build_mem_snapshot_image_config(
             resume_mem_image_config_path,
-            &mem_layer_path,
+            &layer_path_for_config,
+            descriptor.as_ref(),
             snapshot_dir,
             memory_output,
         )
@@ -908,7 +929,8 @@ impl FirecrackerSandbox {
         vm_state_path: &Path,
         snapshot_dir: &Path,
         memory_output: OverlaybdCompactOutput,
-    ) -> Result<(PathBuf, u64)> {
+        direct: Option<&Path>,
+    ) -> Result<(PathBuf, u64, Option<super::mirror::MirrorOutcome>)> {
         let mem_overlaybd_dir = snapshot_dir.join("mem_overlaybd");
         let firecracker_pid = self.fc_instance.pid()?;
         self.fc_instance
@@ -923,6 +945,7 @@ impl FirecrackerSandbox {
             &dirty_ranges,
             &mem_overlaybd_dir,
             memory_output,
+            direct,
         )
         .await
         .context("convert dirty memory ranges to overlaybd layer")
@@ -954,15 +977,19 @@ impl FirecrackerSandbox {
     pub async fn stop(&mut self) -> Result<()> {
         debug!("stopping firecracker sandbox");
 
-        self.fc_instance
-            .stop(self.runtime_policy.socket_timeout)
-            .await?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.fc_stop", "");
+            self.fc_instance
+                .stop(self.runtime_policy.socket_timeout)
+                .await?;
+        }
 
         // Clear envd instance
         self.envd_instance = None;
 
         // Cleanup ublk device (must happen after FC stop, before network cleanup)
         if let Some(runtime) = self.rootfs_runtime.take() {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.ublk_rootfs", "");
             if let Err(e) = UblkDeviceManager::global()
                 .release_device(&runtime.device)
                 .await
@@ -974,12 +1001,14 @@ impl FirecrackerSandbox {
         // Shared memory device: release explicitly so a following resume for
         // the same memory image cannot race the detached Drop cleanup.
         if let Some(mem_device) = self.mem_ublk_device.take() {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.ublk_mem", "");
             if let Err(e) = mem_device.release().await {
                 warn!(error = %e, "failed to release shared memory ublk device during stop");
             }
         }
 
         for runtime in self.extra_drive_runtimes.drain(..) {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.ublk_extra", "");
             if let Err(e) = UblkDeviceManager::global()
                 .release_device(&runtime.device)
                 .await
@@ -996,6 +1025,7 @@ impl FirecrackerSandbox {
 
         // Cleanup network resources
         if let Some(slot) = self.network_slot.take() {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.network", "");
             let idx = slot.idx;
             NetworkManager::global()
                 .release(slot)

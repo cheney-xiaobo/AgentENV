@@ -1388,7 +1388,9 @@ fn validate_publish_manifest_image_configs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::SandboxResources;
     use object_store_operator::CredentialSource;
+    use std::path::PathBuf;
     use serde_json::json;
 
     fn write_test_image(path: &Path, value: serde_json::Value) {
@@ -1592,7 +1594,10 @@ mod tests {
                 external("sha256:rootfs-ext", 1024),
                 managed_ref("sha256:rootfs-b", 8192),
             ],
-            memory_layers: vec![managed("sha256:mem-a", 512), managed("sha256:mem-b", 1024)],
+            memory_layers: vec![
+                managed_ref("sha256:mem-a", 512),
+                managed_ref("sha256:mem-b", 1024),
+            ],
             attached_drives: vec![CommittedAttachedDrive::Overlaybd {
                 drive_id: "drive-0".to_string(),
                 layers: vec![
@@ -1650,7 +1655,7 @@ mod tests {
         };
         let committed = CommittedSnapshot {
             rootfs_layers: vec![OverlaybdLayerRef::Managed(shared.clone())],
-            memory_layers: vec![shared.clone()],
+            memory_layers: vec![OverlaybdLayerRef::Managed(shared.clone())],
             attached_drives: vec![CommittedAttachedDrive::Overlaybd {
                 drive_id: "drive-0".to_string(),
                 layers: vec![OverlaybdLayerRef::Managed(shared)],

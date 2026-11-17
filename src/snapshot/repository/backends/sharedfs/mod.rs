@@ -53,6 +53,7 @@ pub(crate) const SHARED_FS_LAYERS_DIR: &str = "layers";
 ///     ├── memory-startup.pack   (optional)
 ///     └── layers/               (delta layers)
 /// ```
+#[derive(Clone)]
 pub(crate) struct SharedFsStorage {
     root: PathBuf,
     catalog: Arc<PosixFsCatalogStore>,
@@ -131,21 +132,28 @@ impl SharedFsStorage {
 
     /// Copies a delta layer file into the shared filesystem and returns a
     /// [`SharedFSPathLayer`] reference.
-    pub(crate) fn store_delta_layer(
+    /// Copies a delta layer file into the shared filesystem and returns the
+    /// destination path.
+    pub(crate) fn copy_delta_layer_file(
         &self,
         id: &SnapshotId,
         source: &Path,
-        digest: &str,
-        size: u64,
-        uuid: Option<String>,
-    ) -> RepositoryResult<SharedFSPathLayer> {
+        label: &'static str,
+        layers_dir_label: &'static str,
+    ) -> RepositoryResult<PathBuf> {
         let dir = self.layers_dir(id);
-        std::fs::create_dir_all(&dir).map_err(|error| {
-            RepositoryError::backend(
-                format!("create shared-fs layers dir '{}'", dir.display()),
-                error,
-            )
-        })?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                layers_dir_label,
+                format!("dir={}", dir.display()),
+            );
+            std::fs::create_dir_all(&dir).map_err(|error| {
+                RepositoryError::backend(
+                    format!("create shared-fs layers dir '{}'", dir.display()),
+                    error,
+                )
+            })?;
+        }
         let file_name = source
             .file_name()
             .and_then(|name| name.to_str())
@@ -154,6 +162,14 @@ impl SharedFsStorage {
             })?;
         let destination = dir.join(file_name);
         if !destination.exists() {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                label,
+                format!(
+                    "src={} dst={}",
+                    source.display(),
+                    destination.display()
+                ),
+            );
             std::fs::copy(source, &destination).map_err(|error| {
                 RepositoryError::backend(
                     format!(
@@ -165,6 +181,21 @@ impl SharedFsStorage {
                 )
             })?;
         }
+        Ok(destination)
+    }
+
+    pub(crate) fn store_delta_layer(
+        &self,
+        id: &SnapshotId,
+        source: &Path,
+        digest: &str,
+        size: u64,
+        uuid: Option<String>,
+        label: &'static str,
+        layers_dir_label: &'static str,
+    ) -> RepositoryResult<SharedFSPathLayer> {
+        let destination =
+            self.copy_delta_layer_file(id, source, label, layers_dir_label)?;
         Ok(SharedFSPathLayer {
             path: destination.display().to_string(),
             digest: digest.to_string(),
@@ -259,6 +290,8 @@ async fn derive_disk_layers(
                         descriptor.size
                     },
                     overlaybd_layer_uuid(layer_path),
+                    "publish.disk.fs_copy",
+                    "publish.disk.layers_dir",
                 )?;
                 out.push(OverlaybdLayerRef::SharedFS(shared));
                 continue;
@@ -361,7 +394,17 @@ impl SharedFsSnapshotRepository {
         manifest: FirecrackerSnapshotManifest,
     ) -> RepositoryResult<SnapshotRecord> {
         let id = metadata.id.clone();
-        let session = self.storage.catalog().begin_publish(&id)?;
+        let _p_total = crate::observability::stage_probe::StageProbe::start(
+            "publish.total",
+            format!("id={id}"),
+        );
+        let session = {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "publish.begin_publish",
+                format!("id={id}"),
+            );
+            self.storage.catalog().begin_publish(&id)?
+        };
 
         let publish_result = async {
             // Duplicate drive-id guard.
@@ -386,6 +429,10 @@ impl SharedFsSnapshotRepository {
             }
 
             // Fixed artifacts.
+            let _p_fixed = crate::observability::stage_probe::StageProbe::start(
+                "publish.fixed_artifacts",
+                format!("id={id}"),
+            );
             let vm_state = std::fs::read(&manifest.vm_state.path).map_err(|error| {
                 RepositoryError::backend(
                     format!("read vm_state '{}'", manifest.vm_state.path.display()),
@@ -402,22 +449,35 @@ impl SharedFsSnapshotRepository {
                 SNAPSHOT_ARTIFACT_LAYOUT.firecracker_manifest,
                 &manifest_bytes,
             )?;
+            drop(_p_fixed);
 
             // Layers.
-            let rootfs_layers = derive_disk_layers(
-                &self.storage,
-                &id,
-                &manifest.rootfs.image_config_path,
-                self.layers.as_ref(),
-            )
-            .await?;
-            let memory_layers = derive_memory_layers(
-                &self.storage,
-                &id,
-                &manifest.memory.image_config_path,
-                self.layers.as_ref(),
-            )
-            .await?;
+            let rootfs_layers = {
+                let _p = crate::observability::stage_probe::StageProbe::start(
+                    "publish.derive_disk_layers",
+                    format!("id={id}"),
+                );
+                derive_disk_layers(
+                    &self.storage,
+                    &id,
+                    &manifest.rootfs.image_config_path,
+                    self.layers.as_ref(),
+                )
+                .await?
+            };
+            let memory_layers = {
+                let _p = crate::observability::stage_probe::StageProbe::start(
+                    "publish.derive_memory_layers",
+                    format!("id={id}"),
+                );
+                derive_memory_layers(
+                    &self.storage,
+                    &id,
+                    &manifest.memory.image_config_path,
+                    self.layers.as_ref(),
+                )
+                .await?
+            };
             let attached_drives = {
                 let mut drives = Vec::with_capacity(manifest.attached_drives.len());
                 for drive in &manifest.attached_drives {
@@ -448,9 +508,15 @@ impl SharedFsSnapshotRepository {
 
             let committed =
                 self.committed(&metadata, rootfs_layers, memory_layers, attached_drives);
-            self.storage
-                .catalog()
-                .commit_publish(&session, metadata, committed)
+            {
+                let _p = crate::observability::stage_probe::StageProbe::start(
+                    "publish.commit",
+                    format!("id={id}"),
+                );
+                self.storage
+                    .catalog()
+                    .commit_publish(&session, metadata, committed)
+            }
         }
         .await;
 
@@ -484,7 +550,27 @@ async fn derive_memory_layers(
         )
     })?;
     let mut out = Vec::with_capacity(image_config.lowers.len());
+    let shared_root = storage.root();
     for (index, layer) in image_config.lowers.into_iter().enumerate() {
+        // Direct-publish product: the layer already lives on the shared
+        // filesystem with a digest, so reference it without hash or copy.
+        if !layer.digest.is_empty()
+            && layer.size > 0
+            && Path::new(&layer.file).starts_with(shared_root)
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "publish.mem.direct_ref",
+                format!("path={}", layer.file),
+            );
+            out.push(OverlaybdLayerRef::SharedFS(SharedFSPathLayer {
+                path: layer.file.clone(),
+                digest: layer.digest.clone(),
+                size: layer.size,
+                uuid: overlaybd_layer_uuid(Path::new(&layer.file)),
+            }));
+            continue;
+        }
+
         // Remote managed layer (already in OSS, no local file): keep as-is.
         // The layer has a digest and size but an empty file path because it
         // was inherited from a prior snapshot's memory image config and was
@@ -516,18 +602,7 @@ async fn derive_memory_layers(
             out.push(OverlaybdLayerRef::Managed(managed));
             continue;
         }
-        let digest = if !layer.digest.is_empty() {
-            layer.digest.clone()
-        } else {
-            crate::digest::FileDigest::describe_blocking(layer_path)
-                .map_err(|error| {
-                    RepositoryError::backend(
-                        format!("describe memory layer '{}'", layer_path.display()),
-                        error,
-                    )
-                })?
-                .sha256
-        };
+        let uuid = overlaybd_layer_uuid(layer_path);
         let size = if layer.size > 0 {
             layer.size
         } else {
@@ -540,14 +615,73 @@ async fn derive_memory_layers(
                 })?
                 .len()
         };
-        let shared = storage.store_delta_layer(
-            id,
-            layer_path,
-            &digest,
+
+        // Hash (CPU-bound) and copy (I/O-bound) both read the same local page
+        // cache, so run them concurrently on the blocking pool.
+        let (digest, destination) = if !layer.digest.is_empty() {
+            let storage_owned = SharedFsStorage::clone(storage);
+            let id_owned = SnapshotId::clone(id);
+            let src = layer_path.to_path_buf();
+            let dest = tokio::task::spawn_blocking(move || {
+                storage_owned.copy_delta_layer_file(
+                    &id_owned,
+                    &src,
+                    "publish.mem.fs_copy",
+                    "publish.mem.layers_dir",
+                )
+            })
+            .await
+            .map_err(|error| {
+                RepositoryError::backend("copy task join", anyhow::anyhow!(error))
+            })??;
+            (layer.digest.clone(), dest)
+        } else {
+            let storage_owned = SharedFsStorage::clone(storage);
+            let id_owned = SnapshotId::clone(id);
+            let src_for_copy = layer_path.to_path_buf();
+            let src_for_hash = layer_path.to_path_buf();
+
+            let hash_task = tokio::task::spawn_blocking(move || {
+                let _p = crate::observability::stage_probe::StageProbe::start(
+                    "publish.mem.describe",
+                    format!("path={}", src_for_hash.display()),
+                );
+                crate::digest::FileDigest::describe_blocking(&src_for_hash)
+            });
+            let copy_task = tokio::task::spawn_blocking(move || {
+                storage_owned.copy_delta_layer_file(
+                    &id_owned,
+                    &src_for_copy,
+                    "publish.mem.fs_copy",
+                    "publish.mem.layers_dir",
+                )
+            });
+
+            let (hash_res, copy_res) = tokio::join!(hash_task, copy_task);
+            let digest = hash_res
+                .map_err(|error| {
+                    RepositoryError::backend("hash task join", anyhow::anyhow!(error))
+                })?
+                .map_err(|error| {
+                    RepositoryError::backend(
+                        format!("describe memory layer '{}'", layer_path.display()),
+                        error,
+                    )
+                })?
+                .sha256;
+            let destination = copy_res
+                .map_err(|error| {
+                    RepositoryError::backend("copy task join", anyhow::anyhow!(error))
+                })??;
+            (digest, destination)
+        };
+
+        out.push(OverlaybdLayerRef::SharedFS(SharedFSPathLayer {
+            path: destination.display().to_string(),
+            digest,
             size,
-            overlaybd_layer_uuid(layer_path),
-        )?;
-        out.push(OverlaybdLayerRef::SharedFS(shared));
+            uuid,
+        }));
     }
     Ok(out)
 }
@@ -600,6 +734,14 @@ impl SnapshotRepository for SharedFsSnapshotRepository {
         reason: crate::snapshot::TemplateBuildErrorReason,
     ) -> RepositoryResult<()> {
         self.storage.catalog().mark_error(id, reason)
+    }
+
+    fn direct_publish_layer_path(&self, id: &SnapshotId) -> Option<PathBuf> {
+        Some(self.storage.layers_dir(id).join("overlaybd.commit"))
+    }
+
+    fn cleanup_direct_publish(&self, id: &SnapshotId) {
+        self.storage.cleanup_snapshot_dir(id);
     }
 }
 

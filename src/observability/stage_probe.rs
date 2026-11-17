@@ -52,3 +52,17 @@ impl Drop for StageProbe {
         }
     }
 }
+
+/// 直接输出一条累计值（micros 由调用方给出），用于“累计计数器”型探针。
+pub fn emit(label: &'static str, micros: u64, context: impl Into<String>) {
+    let Some(path) = probe_path() else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "PROBE\t{}\t{}\t{}", label, micros, context.into());
+    }
+}
