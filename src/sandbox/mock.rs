@@ -36,6 +36,10 @@ impl PausedSandboxState for MockSnapshot {
     fn runtime_artifacts(&self) -> RuntimeArtifactSet {
         RuntimeArtifactSet::empty()
     }
+
+    fn create_captured_snapshot(&self) -> Result<CapturedSandboxSnapshot> {
+        Ok(CapturedSandboxSnapshot::new(MockCapturedSnapshot))
+    }
 }
 
 #[derive(Debug)]

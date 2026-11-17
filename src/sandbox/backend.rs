@@ -438,3 +438,37 @@ pub trait SandboxExecutor: Send {
         self.executor()?.start_process(cmd, args, opts).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct UnsupportedPausedState;
+
+    impl PausedSandboxState for UnsupportedPausedState {
+        fn encode(&self) -> Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+
+        fn runtime_artifacts(&self) -> RuntimeArtifactSet {
+            RuntimeArtifactSet::empty()
+        }
+        // Intentionally does not override create_captured_snapshot().
+    }
+
+    #[test]
+    fn paused_state_default_capture_is_unsupported() {
+        // NOTE: CapturedSandboxSnapshot does not implement Debug, so
+        // `.unwrap_err()` would not compile; match explicitly.
+        let err = match UnsupportedPausedState.create_captured_snapshot() {
+            Ok(_) => panic!("default paused capture should be unsupported"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("does not support capturing a snapshot from a persisted paused state"),
+            "{err:#}"
+        );
+    }
+}

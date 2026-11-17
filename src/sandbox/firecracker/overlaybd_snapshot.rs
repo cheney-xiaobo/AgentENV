@@ -939,16 +939,25 @@ mod tests {
         );
     }
 
+    fn canonical_or_raw(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
     #[test]
     fn split_runtime_suffix_preserves_stable_lowers() {
+        // Resolve symlinked roots the same way canonicalized_runtime_owned_roots()
+        // does; otherwise /var/lib/aenv/... never matches the canonical /home/aenv/...
         let config = ConfigManager::global_config();
-        let snapshot_store_root = config
-            .backend
-            .posix_fs
-            .as_ref()
-            .map(|posix_fs| posix_fs.snapshot_store.clone())
-            .unwrap_or_else(|| std::env::temp_dir().join("test_snapshot_store"));
-        let persisted_sandbox_store_root = config.orchestrator.persisted_sandbox_store_path.clone();
+        let snapshot_store_root = canonical_or_raw(
+            &config
+                .backend
+                .posix_fs
+                .as_ref()
+                .map(|posix_fs| posix_fs.snapshot_store.clone())
+                .unwrap_or_else(|| std::env::temp_dir().join("test_snapshot_store")),
+        );
+        let persisted_sandbox_store_root =
+            canonical_or_raw(&config.orchestrator.persisted_sandbox_store_path);
         let snapshot_store_lower = snapshot_store_root
             .join("managed-layers")
             .join("sha256_base.overlaybd.commit");
@@ -958,7 +967,8 @@ mod tests {
             .join("1700000000000")
             .join("rootfs")
             .join("snapshot.commit");
-        let managed_base_lower = managed_snapshot_base().join("sandbox/1700000000001/mem.commit");
+        let managed_base_lower =
+            canonical_or_raw(&managed_snapshot_base()).join("sandbox/1700000000001/mem.commit");
         let lowers = vec![
             LayerConfig {
                 file: String::new(),
