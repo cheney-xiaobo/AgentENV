@@ -751,12 +751,22 @@ impl FirecrackerSandbox {
         snapshot_dir: &Path,
         direct: Option<PathBuf>,
     ) -> Result<(FirecrackerSnapshotConfig, FirecrackerSnapshotManifest)> {
+        let _p_total = crate::observability::stage_probe::StageProbe::start(
+            "capture.total",
+            format!("direct={}", direct.is_some()),
+        );
         debug!(snapshot_dir = %snapshot_dir.display(), "pausing sandbox");
-        self.fc_instance.pause().await?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start("capture.pause", "");
+            self.fc_instance.pause().await?;
+        }
 
-        tokio::fs::create_dir_all(snapshot_dir)
-            .await
-            .with_context(|| format!("create snapshot dir {}", snapshot_dir.display()))?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start("capture.dir_setup", "");
+            tokio::fs::create_dir_all(snapshot_dir)
+                .await
+                .with_context(|| format!("create snapshot dir {}", snapshot_dir.display()))?;
+        }
 
         let snapshot_result = self.snapshot_to_dir(snapshot_dir, direct.as_deref()).await;
         match snapshot_result {
@@ -802,6 +812,7 @@ impl FirecrackerSandbox {
             ),
             _ => (mem_layer_path.clone(), None),
         };
+        let _p_cfg = crate::observability::stage_probe::StageProbe::start("capture.mem_config", "");
         let mem_image_config = build_mem_snapshot_image_config(
             resume_mem_image_config_path,
             &layer_path_for_config,
@@ -823,6 +834,7 @@ impl FirecrackerSandbox {
                 mem_image_config_path.display()
             )
         })?;
+        drop(_p_cfg);
 
         let mem_overlaybd_config = OverlaybdConfig {
             image_config_path: mem_image_config_path,
@@ -830,6 +842,7 @@ impl FirecrackerSandbox {
             runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
         };
 
+        let _p_rootfs = crate::observability::stage_probe::StageProbe::start("capture.rootfs", "");
         let (base_rootfs_path, rootfs_virtual_size) = if self.uses_overlaybd_ublk() {
             let overlaybd_source = self
                 .launch
@@ -866,10 +879,13 @@ impl FirecrackerSandbox {
                 .context("persist rootfs virtual size for snapshot")?;
             (rootfs_path, size)
         };
+        drop(_p_rootfs);
+        let _p_extra = crate::observability::stage_probe::StageProbe::start("capture.extra_drives", "");
         let snapshot_extra_drives = self
             .snapshot_extra_drives(snapshot_dir)
             .await
             .context("snapshot extra drives to persistent dir")?;
+        drop(_p_extra);
         let mut snapshot_common = self.launch.common().clone();
         snapshot_common.network_policy = self.current_network_policy.clone();
         snapshot_common.custom_extension_params = self.current_custom_extension_params.clone();
@@ -897,6 +913,7 @@ impl FirecrackerSandbox {
         });
         snapshot_common.rootfs_virtual_size = Some(rootfs_virtual_size);
 
+        let _p_manifest = crate::observability::stage_probe::StageProbe::start("capture.manifest", "");
         let manifest = FirecrackerSnapshotManifest::new(
             vm_state_path.clone(),
             mem_overlaybd_config.image_config_path.clone(),
@@ -906,6 +923,7 @@ impl FirecrackerSandbox {
             &snapshot_extra_drives,
         )
         .context("build firecracker snapshot manifest")?;
+        drop(_p_manifest);
 
         let snapshot = FirecrackerSnapshotConfig {
             common: snapshot_common,
@@ -933,22 +951,28 @@ impl FirecrackerSandbox {
     ) -> Result<(PathBuf, u64, Option<super::mirror::MirrorOutcome>)> {
         let mem_overlaybd_dir = snapshot_dir.join("mem_overlaybd");
         let firecracker_pid = self.fc_instance.pid()?;
+        let _p_vm = crate::observability::stage_probe::StageProbe::start("capture.vm_state", "");
         self.fc_instance
             .create_state_only_snapshot(vm_state_path)
             .await?;
+        drop(_p_vm);
         // `vm_state.bin` now represents this paused VM state. Any later
         // error aborts this direct snapshot attempt and is propagated to
         // the lifecycle caller for recovery.
+        let _p_dirty = crate::observability::stage_probe::StageProbe::start("capture.dirty_ranges", "");
         let dirty_ranges = self.fc_instance.get_dirty_memory_ranges().await?;
-        convert_dirty_memory_to_overlaybd(
+        drop(_p_dirty);
+        let _p_compact = crate::observability::stage_probe::StageProbe::start("capture.compact", "");
+        let compact_result = convert_dirty_memory_to_overlaybd(
             firecracker_pid,
             &dirty_ranges,
             &mem_overlaybd_dir,
             memory_output,
             direct,
         )
-        .await
-        .context("convert dirty memory ranges to overlaybd layer")
+        .await;
+        drop(_p_compact);
+        compact_result.context("convert dirty memory ranges to overlaybd layer")
     }
 
     /// Resume a paused sandbox in-place.

@@ -212,6 +212,7 @@ fn run_pusher(
     let mut next = 0u64;
     let mut ordered = true;
     let mut hash_ns = 0u128;
+    let mut write_ns = 0u128;
     let mut write_count = 0u64;
     let mut write_bytes = 0u64;
 
@@ -219,8 +220,10 @@ fn run_pusher(
         if chunk.offset != next {
             ordered = false;
         }
+        let t_w = std::time::Instant::now();
         file.write_all_at(&chunk.bytes, chunk.offset)
             .with_context(|| format!("mirror pwrite at {}", chunk.offset))?;
+        write_ns += t_w.elapsed().as_nanos();
         write_count += 1;
         write_bytes += chunk.bytes.len() as u64;
         if ordered {
@@ -241,6 +244,11 @@ fn run_pusher(
         format!("enabled={fsync}"),
     );
 
+    crate::observability::stage_probe::emit(
+        "capture.mem.mirror.write",
+        (write_ns / 1000) as u64,
+        format!("count={write_count}"),
+    );
     crate::observability::stage_probe::emit(
         "capture.mem.mirror.hash",
         (hash_ns / 1000) as u64,

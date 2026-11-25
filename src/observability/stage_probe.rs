@@ -48,7 +48,8 @@ impl Drop for StageProbe {
             .append(true)
             .open(path)
         {
-            let _ = writeln!(file, "PROBE\t{}\t{}\t{}", self.label, micros, self.context);
+            let line = format!("PROBE\t{}\t{}\t{}\n", self.label, micros, self.context);
+            let _ = file.write_all(line.as_bytes());
         }
     }
 }
@@ -63,6 +64,7 @@ pub fn emit(label: &'static str, micros: u64, context: impl Into<String>) {
         .append(true)
         .open(path)
     {
-        let _ = writeln!(file, "PROBE\t{}\t{}\t{}", label, micros, context.into());
+        let line = format!("PROBE\t{}\t{}\t{}\n", label, micros, context.into());
+        let _ = file.write_all(line.as_bytes());
     }
 }
