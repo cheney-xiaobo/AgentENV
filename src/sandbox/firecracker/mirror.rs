@@ -377,3 +377,30 @@ fn run_pusher(
         size: next,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use overlaybd::backend::local::LocalFile;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn hash_only_matches_written_bytes() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("layer");
+        let local: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&path).expect("local file"));
+        let (wrapped, handle) = MirrorFile::create_hash_only(local, 4).expect("hash-only file");
+
+        let data = vec![7u8; 1024 * 1024];
+        wrapped.write_at(0, &data).await.expect("write");
+        // The pusher exits only after every sender is dropped; production
+        // drops the writer when compact returns, so mirror the same order.
+        drop(wrapped);
+        let outcome = handle.finish().await.expect("finish");
+
+        let expected = format!("sha256:{:x}", Sha256::digest(&data));
+        assert_eq!(outcome.digest.as_deref(), Some(expected.as_str()));
+        assert_eq!(outcome.size, data.len() as u64);
+        assert_eq!(std::fs::read(&path).expect("read back"), data);
+    }
+}
