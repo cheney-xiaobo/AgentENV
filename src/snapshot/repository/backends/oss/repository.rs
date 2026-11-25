@@ -1267,14 +1267,20 @@ impl OssSnapshotRepository {
                 "publish.oss.mem.describe",
                 "",
             );
-            crate::digest::FileDigest::describe(&canonical)
-                .await
-                .map_err(|e| {
-                    RepositoryError::backend(
-                        format!("describe managed layer '{}'", canonical.display()),
-                        e,
-                    )
-                })?
+            // Hashing is CPU-bound and must not occupy an async worker: under
+            // concurrency that is what made describe grow super-linearly.
+            let hash_path = canonical.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::digest::FileDigest::describe_blocking(&hash_path)
+            })
+            .await
+            .map_err(|e| RepositoryError::backend("describe task join", e))?
+            .map_err(|e| {
+                RepositoryError::backend(
+                    format!("describe managed layer '{}'", canonical.display()),
+                    e,
+                )
+            })?
         };
         let oss_key = OssSnapshotArtifactLayout::managed_layer_key(&descriptor.sha256);
         {
