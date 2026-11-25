@@ -736,8 +736,13 @@ impl SnapshotRepository for SharedFsSnapshotRepository {
         self.storage.catalog().mark_error(id, reason)
     }
 
-    fn direct_publish_layer_path(&self, id: &SnapshotId) -> Option<PathBuf> {
-        Some(self.storage.layers_dir(id).join("overlaybd.commit"))
+    fn capture_directive(
+        &self,
+        id: &SnapshotId,
+    ) -> crate::snapshot::repository::interfaces::CaptureDirective {
+        crate::snapshot::repository::interfaces::CaptureDirective::direct(
+            self.storage.layers_dir(id).join("overlaybd.commit"),
+        )
     }
 
     fn cleanup_direct_publish(&self, id: &SnapshotId) {

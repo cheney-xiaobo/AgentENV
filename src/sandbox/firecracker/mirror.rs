@@ -70,7 +70,7 @@ impl MirrorFile {
         std::thread::Builder::new()
             .name("aenv-mirror".into())
             .spawn(move || {
-                let outcome = run_pusher(&path, rx, &failed_thread, fsync);
+                let outcome = run_pusher(Some(&path), rx, &failed_thread, fsync);
                 let _ = done_tx.send(outcome);
             })
             .context("spawn mirror thread")?;
@@ -85,7 +85,44 @@ impl MirrorFile {
             Arc::new(file),
             MirrorHandle {
                 done: done_rx,
-                remote_path: remote_path.to_path_buf(),
+                remote_path: Some(remote_path.to_path_buf()),
+                stats,
+            },
+        ))
+    }
+
+    /// Wrap a local writer and hash the same byte stream on a dedicated
+    /// thread, without writing a second copy. Used by backends that keep the
+    /// layer local (OSS) but want the digest available at publish time.
+    pub(crate) fn create_hash_only(
+        local: Arc<dyn VirtualFile>,
+        queue_depth: usize,
+    ) -> Result<(Arc<dyn VirtualFile>, MirrorHandle)> {
+        let (tx, rx) = mpsc::channel::<Chunk>(queue_depth.max(1));
+        let (done_tx, done_rx) = oneshot::channel();
+        let failed = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(MirrorStats::default());
+
+        let failed_thread = Arc::clone(&failed);
+        std::thread::Builder::new()
+            .name("aenv-hash".into())
+            .spawn(move || {
+                let outcome = run_pusher(None, rx, &failed_thread, false);
+                let _ = done_tx.send(outcome);
+            })
+            .context("spawn memory hash thread")?;
+
+        let file = MirrorFile {
+            local,
+            tx: Some(tx),
+            failed: Arc::clone(&failed),
+            stats: Arc::clone(&stats),
+        };
+        Ok((
+            Arc::new(file),
+            MirrorHandle {
+                done: done_rx,
+                remote_path: None,
                 stats,
             },
         ))
@@ -148,48 +185,93 @@ impl VirtualFile for MirrorFile {
 
 pub(crate) struct MirrorHandle {
     done: oneshot::Receiver<Result<MirrorOutcome>>,
-    remote_path: PathBuf,
+    /// `None` for the hash-only variant, which writes no second copy.
+    remote_path: Option<PathBuf>,
     stats: Arc<MirrorStats>,
 }
 
 impl MirrorHandle {
+    pub(crate) fn is_hash_only(&self) -> bool {
+        self.remote_path.is_none()
+    }
+
     /// Wait for the pusher to drain and finish. On failure the half-written
     /// remote file is removed so publish cannot accidentally reuse it.
     pub(crate) async fn finish(self) -> Result<MirrorOutcome> {
         let stats = Arc::clone(&self.stats);
+        let (local_label, send_label, queue_label) = if self.remote_path.is_some() {
+            (
+                "capture.mem.mirror.local_pwrite",
+                "capture.mem.mirror.send_wait",
+                "capture.mem.mirror.queue_max",
+            )
+        } else {
+            (
+                "capture.mem.hash.local_pwrite",
+                "capture.mem.hash.send_wait",
+                "capture.mem.hash.queue_max",
+            )
+        };
         let outcome = self.done.await;
         crate::observability::stage_probe::emit(
-            "capture.mem.mirror.local_pwrite",
+            local_label,
             stats.local_ns.load(Ordering::Relaxed) / 1000,
             "",
         );
         crate::observability::stage_probe::emit(
-            "capture.mem.mirror.send_wait",
+            send_label,
             stats.send_wait_ns.load(Ordering::Relaxed) / 1000,
             "",
         );
         let qm = stats.queue_max.load(Ordering::Acquire);
-        crate::observability::stage_probe::emit(
-            "capture.mem.mirror.queue_max",
-            qm as u64,
-            format!("depth={qm}"),
-        );
+        crate::observability::stage_probe::emit(queue_label, qm as u64, format!("depth={qm}"));
         match outcome {
             Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(err)) => {
-                let _ = std::fs::remove_file(&self.remote_path);
+                if let Some(path) = &self.remote_path {
+                    let _ = std::fs::remove_file(path);
+                }
                 Err(err)
             }
             Err(_) => {
-                let _ = std::fs::remove_file(&self.remote_path);
+                if let Some(path) = &self.remote_path {
+                    let _ = std::fs::remove_file(path);
+                }
                 Err(anyhow!("mirror thread panicked"))
             }
         }
     }
 }
 
+struct ProbeLabels {
+    push: &'static str,
+    fsync: &'static str,
+    write: &'static str,
+    hash: &'static str,
+    write_count: &'static str,
+    write_avg_bytes: &'static str,
+}
+
+const MIRROR_LABELS: ProbeLabels = ProbeLabels {
+    push: "capture.mem.mirror.push",
+    fsync: "capture.mem.mirror.fsync",
+    write: "capture.mem.mirror.write",
+    hash: "capture.mem.mirror.hash",
+    write_count: "capture.mem.mirror.write_count",
+    write_avg_bytes: "capture.mem.mirror.write_avg_bytes",
+};
+
+const HASH_LABELS: ProbeLabels = ProbeLabels {
+    push: "capture.mem.hash.push",
+    fsync: "capture.mem.hash.fsync",
+    write: "capture.mem.hash.write",
+    hash: "capture.mem.hash.hash",
+    write_count: "capture.mem.hash.write_count",
+    write_avg_bytes: "capture.mem.hash.write_avg_bytes",
+};
+
 fn run_pusher(
-    path: &Path,
+    path: Option<&Path>,
     mut rx: mpsc::Receiver<Chunk>,
     failed: &AtomicBool,
     fsync: bool,
@@ -197,16 +279,29 @@ fn run_pusher(
     if std::env::var("AENV_MIRROR_FORCE_FAIL").is_ok() {
         return Err(anyhow!("forced mirror failure (test)"));
     }
+    let labels = if path.is_some() {
+        &MIRROR_LABELS
+    } else {
+        &HASH_LABELS
+    };
     let _p_push = crate::observability::stage_probe::StageProbe::start(
-        "capture.mem.mirror.push",
-        format!("path={}", path.display()),
+        labels.push,
+        match path {
+            Some(path) => format!("path={}", path.display()),
+            None => "hash_only=true".to_string(),
+        },
     );
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(path)
-        .with_context(|| format!("open mirror file {}", path.display()))?;
+    let file = match path {
+        Some(path) => Some(
+            OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(path)
+                .with_context(|| format!("open mirror file {}", path.display()))?,
+        ),
+        None => None,
+    };
 
     let mut hasher = Sha256::new();
     let mut next = 0u64;
@@ -220,12 +315,14 @@ fn run_pusher(
         if chunk.offset != next {
             ordered = false;
         }
-        let t_w = std::time::Instant::now();
-        file.write_all_at(&chunk.bytes, chunk.offset)
-            .with_context(|| format!("mirror pwrite at {}", chunk.offset))?;
-        write_ns += t_w.elapsed().as_nanos();
-        write_count += 1;
-        write_bytes += chunk.bytes.len() as u64;
+        if let Some(file) = &file {
+            let t_w = std::time::Instant::now();
+            file.write_all_at(&chunk.bytes, chunk.offset)
+                .with_context(|| format!("mirror pwrite at {}", chunk.offset))?;
+            write_ns += t_w.elapsed().as_nanos();
+            write_count += 1;
+            write_bytes += chunk.bytes.len() as u64;
+        }
         if ordered {
             let t = std::time::Instant::now();
             hasher.update(&chunk.bytes);
@@ -236,31 +333,33 @@ fn run_pusher(
 
     let t_fsync = std::time::Instant::now();
     if fsync {
-        file.sync_all().context("mirror fsync")?;
+        if let Some(file) = &file {
+            file.sync_all().context("mirror fsync")?;
+        }
     }
     crate::observability::stage_probe::emit(
-        "capture.mem.mirror.fsync",
+        labels.fsync,
         t_fsync.elapsed().as_micros() as u64,
         format!("enabled={fsync}"),
     );
 
     crate::observability::stage_probe::emit(
-        "capture.mem.mirror.write",
+        labels.write,
         (write_ns / 1000) as u64,
         format!("count={write_count}"),
     );
     crate::observability::stage_probe::emit(
-        "capture.mem.mirror.hash",
+        labels.hash,
         (hash_ns / 1000) as u64,
         format!("bytes={next}"),
     );
     crate::observability::stage_probe::emit(
-        "capture.mem.mirror.write_count",
+        labels.write_count,
         write_count,
         format!("bytes={write_bytes}"),
     );
     crate::observability::stage_probe::emit(
-        "capture.mem.mirror.write_avg_bytes",
+        labels.write_avg_bytes,
         if write_count == 0 {
             0
         } else {

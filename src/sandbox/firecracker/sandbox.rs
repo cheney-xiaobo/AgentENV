@@ -36,6 +36,7 @@ use crate::sandbox::backend::{
     SandboxRuntimeInfo,
 };
 use crate::sandbox::envd::EnvdInstance;
+use crate::snapshot::repository::interfaces::CaptureDirective;
 use crate::sandbox::extra_drive::{
     prepare_extra_drives, DriveMount, ExtraDrive, ExtraDrivePrepareMode, ROOTFS_DRIVE_ID,
     USER_ROOTFS_DRIVE_ID,
@@ -313,9 +314,13 @@ impl SandboxBackend for FirecrackerSandbox {
         artifact_root: Option<&Path>,
     ) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>> {
         let pause_result = match artifact_root {
-            Some(artifact_root) => FirecrackerSandbox::pause_to_dir(self, artifact_root, None)
-                .await
-                .map(|(snapshot_config, _)| snapshot_config),
+            Some(artifact_root) => FirecrackerSandbox::pause_to_dir(
+                self,
+                artifact_root,
+                CaptureDirective::default(),
+            )
+            .await
+            .map(|(snapshot_config, _)| snapshot_config),
             None => FirecrackerSandbox::pause(self).await,
         };
         let snapshot_config = match pause_result {
@@ -338,7 +343,7 @@ impl SandboxBackend for FirecrackerSandbox {
 
     async fn snapshot(
         &mut self,
-        direct: Option<PathBuf>,
+        directive: CaptureDirective,
     ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         let live_snapshot_root = self
             .live_snapshot_root()
@@ -346,7 +351,7 @@ impl SandboxBackend for FirecrackerSandbox {
             .map_err(SandboxCaptureError::from)?;
         let snapshot_dir = live_snapshot_root.path().join(Uuid::now_v7().to_string());
 
-        let (_, manifest) = match self.pause_to_dir(&snapshot_dir, direct).await {
+        let (_, manifest) = match self.pause_to_dir(&snapshot_dir, directive).await {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 let snapshot_err = SandboxCaptureError::from(err);
@@ -381,7 +386,7 @@ impl SandboxBackend for FirecrackerSandbox {
     /// so it remains safe to call from a running source.
     async fn snapshot_no_resume(
         &mut self,
-        direct: Option<PathBuf>,
+        directive: CaptureDirective,
     ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         // If the microVM is currently paused, we capture directly without
         // any resume at the end so the source stays paused.
@@ -391,7 +396,7 @@ impl SandboxBackend for FirecrackerSandbox {
             .map_err(SandboxCaptureError::from)?;
         let snapshot_dir = live_snapshot_root.path().join(Uuid::now_v7().to_string());
 
-        let (_, manifest) = match self.pause_to_dir(&snapshot_dir, direct).await {
+        let (_, manifest) = match self.pause_to_dir(&snapshot_dir, directive).await {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 let snapshot_err = SandboxCaptureError::from(err);
@@ -738,7 +743,9 @@ impl FirecrackerSandbox {
         snapshot_root.prepare().await?;
         let snapshot_dir = snapshot_root.path().join(Uuid::now_v7().to_string());
 
-        let (mut snapshot, _) = self.pause_to_dir(&snapshot_dir, None).await?;
+        let (mut snapshot, _) = self
+            .pause_to_dir(&snapshot_dir, CaptureDirective::default())
+            .await?;
         snapshot.managed_snapshot_root = Some(snapshot_root);
 
         Ok(snapshot)
@@ -749,11 +756,15 @@ impl FirecrackerSandbox {
     pub async fn pause_to_dir(
         &mut self,
         snapshot_dir: &Path,
-        direct: Option<PathBuf>,
+        directive: CaptureDirective,
     ) -> Result<(FirecrackerSnapshotConfig, FirecrackerSnapshotManifest)> {
         let _p_total = crate::observability::stage_probe::StageProbe::start(
             "capture.total",
-            format!("direct={}", direct.is_some()),
+            format!(
+                "direct={} hash={}",
+                directive.direct_layer_path.is_some(),
+                directive.hash_memory_layer
+            ),
         );
         debug!(snapshot_dir = %snapshot_dir.display(), "pausing sandbox");
         {
@@ -768,7 +779,7 @@ impl FirecrackerSandbox {
                 .with_context(|| format!("create snapshot dir {}", snapshot_dir.display()))?;
         }
 
-        let snapshot_result = self.snapshot_to_dir(snapshot_dir, direct.as_deref()).await;
+        let snapshot_result = self.snapshot_to_dir(snapshot_dir, &directive).await;
         match snapshot_result {
             Ok(snapshot) => Ok(snapshot),
             Err(err) => {
@@ -781,14 +792,19 @@ impl FirecrackerSandbox {
     async fn snapshot_to_dir(
         &self,
         snapshot_dir: &Path,
-        direct: Option<&Path>,
+        directive: &CaptureDirective,
     ) -> Result<(FirecrackerSnapshotConfig, FirecrackerSnapshotManifest)> {
         let vm_state_path = snapshot_dir.join(VM_STATE_FILE_NAME);
         let memory_output = OverlaybdCompactOutput::from_memory_snapshot_config(
             &ConfigManager::global_config().memory_snapshot,
         );
         let (mem_layer_path, mem_virtual_size, mirror_outcome) = self
-            .snapshot_memory_to_overlaybd(&vm_state_path, snapshot_dir, memory_output, direct)
+            .snapshot_memory_to_overlaybd(
+                &vm_state_path,
+                snapshot_dir,
+                memory_output,
+                directive,
+            )
             .await?;
 
         // Build the memory image config: collect parent layers, make runtime
@@ -802,8 +818,9 @@ impl FirecrackerSandbox {
         };
         let (layer_path_for_config, descriptor) = match &mirror_outcome {
             Some(outcome) if outcome.digest.is_some() => (
-                direct
-                    .map(|path| path.to_path_buf())
+                directive
+                    .direct_layer_path
+                    .clone()
                     .unwrap_or_else(|| mem_layer_path.clone()),
                 Some(overlaybd::LayerDescriptor {
                     digest: outcome.digest.clone().unwrap(),
@@ -947,7 +964,7 @@ impl FirecrackerSandbox {
         vm_state_path: &Path,
         snapshot_dir: &Path,
         memory_output: OverlaybdCompactOutput,
-        direct: Option<&Path>,
+        directive: &CaptureDirective,
     ) -> Result<(PathBuf, u64, Option<super::mirror::MirrorOutcome>)> {
         let mem_overlaybd_dir = snapshot_dir.join("mem_overlaybd");
         let firecracker_pid = self.fc_instance.pid()?;
@@ -968,7 +985,8 @@ impl FirecrackerSandbox {
             &dirty_ranges,
             &mem_overlaybd_dir,
             memory_output,
-            direct,
+            directive.direct_layer_path.as_deref(),
+            directive.hash_memory_layer,
         )
         .await;
         drop(_p_compact);

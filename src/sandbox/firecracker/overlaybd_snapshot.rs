@@ -649,31 +649,46 @@ async fn publish_memory_overlaybd_layer(
     mode: OverlaybdCompactOutput,
     concurrency: usize,
     mirror: Option<&Path>,
+    hash_memory_layer: bool,
 ) -> Result<Option<MirrorOutcome>> {
     let lower_tmp = output_path.with_extension("commit.tmp");
-    let (output_file, mirror_handle): (Arc<dyn VirtualFile>, Option<MirrorHandle>) = match mirror {
-        Some(remote) => {
-            let local: Arc<dyn VirtualFile> = Arc::new(
-                LocalFile::new(&lower_tmp)
-                    .with_context(|| format!("create temp lower failed: {}", lower_tmp.display()))?,
-            );
-            let memory_config = &ConfigManager::global_config().memory_snapshot;
-            let (wrapped, handle) = MirrorFile::create(
-                local,
-                remote,
-                memory_config.mirror_queue_depth,
-                memory_config.mirror_fsync,
-            )?;
-            (wrapped, Some(handle))
-        }
-        None => (
-            Arc::new(
-                LocalFile::new(&lower_tmp)
-                    .with_context(|| format!("create temp lower failed: {}", lower_tmp.display()))?,
+    let (output_file, mirror_handle): (Arc<dyn VirtualFile>, Option<MirrorHandle>) =
+        match (mirror, hash_memory_layer) {
+            (Some(remote), _) => {
+                let local: Arc<dyn VirtualFile> = Arc::new(
+                    LocalFile::new(&lower_tmp).with_context(|| {
+                        format!("create temp lower failed: {}", lower_tmp.display())
+                    })?,
+                );
+                let memory_config = &ConfigManager::global_config().memory_snapshot;
+                let (wrapped, handle) = MirrorFile::create(
+                    local,
+                    remote,
+                    memory_config.mirror_queue_depth,
+                    memory_config.mirror_fsync,
+                )?;
+                (wrapped, Some(handle))
+            }
+            (None, true) => {
+                let local: Arc<dyn VirtualFile> = Arc::new(
+                    LocalFile::new(&lower_tmp).with_context(|| {
+                        format!("create temp lower failed: {}", lower_tmp.display())
+                    })?,
+                );
+                let memory_config = &ConfigManager::global_config().memory_snapshot;
+                let (wrapped, handle) =
+                    MirrorFile::create_hash_only(local, memory_config.mirror_queue_depth)?;
+                (wrapped, Some(handle))
+            }
+            (None, false) => (
+                Arc::new(
+                    LocalFile::new(&lower_tmp).with_context(|| {
+                        format!("create temp lower failed: {}", lower_tmp.display())
+                    })?,
+                ),
+                None,
             ),
-            None,
-        ),
-    };
+        };
 
     let build_result = async {
         let commit_args = create_commit_args(output_file, mode, concurrency).await?;
@@ -700,15 +715,26 @@ async fn publish_memory_overlaybd_layer(
     let Some(handle) = mirror_handle else {
         return Ok(None);
     };
-    let _p_wait = crate::observability::stage_probe::StageProbe::start(
-        "capture.mem.mirror.wait",
-        "",
-    );
+    let hash_only = handle.is_hash_only();
+    let wait_label = if hash_only {
+        "capture.mem.hash.wait"
+    } else {
+        "capture.mem.mirror.wait"
+    };
+    let _p_wait = crate::observability::stage_probe::StageProbe::start(wait_label, "");
     match handle.finish().await {
         Ok(outcome) => Ok(Some(outcome)),
         Err(err) => {
-            warn!(error = ?err, "mirror failed; falling back to local publish");
-            crate::observability::stage_probe::emit("capture.mem.mirror.fallback", 1, "");
+            warn!(error = ?err, "memory layer side-channel failed; falling back to local publish");
+            crate::observability::stage_probe::emit(
+                if hash_only {
+                    "capture.mem.hash.fallback"
+                } else {
+                    "capture.mem.mirror.fallback"
+                },
+                1,
+                "",
+            );
             Ok(None)
         }
     }
@@ -805,6 +831,7 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
     output_dir: &Path,
     mode: OverlaybdCompactOutput,
     mirror: Option<&Path>,
+    hash_memory_layer: bool,
 ) -> Result<(PathBuf, u64, Option<MirrorOutcome>)> {
     overlaybd::compact_metrics::reset();
 
@@ -824,6 +851,7 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
         mode,
         DIRECT_MEMORY_SNAPSHOT_COMPACTION_CONCURRENCY,
         mirror,
+        hash_memory_layer,
     )
     .await
     .context("compact dirty memory ranges as overlaybd layer")?;
@@ -1326,6 +1354,7 @@ mod tests {
             OverlaybdCompactOutput::Raw,
             1,
             None,
+            false,
         )
         .await
         .err()

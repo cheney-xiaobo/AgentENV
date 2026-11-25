@@ -18,6 +18,7 @@ use super::{
     SandboxLaunchConfig, SandboxNetworkPolicy,
 };
 use crate::sandbox::CustomExtensionParams;
+use crate::snapshot::repository::interfaces::CaptureDirective;
 use crate::snapshot::RunnableSnapshot;
 use crate::types::SandboxId;
 
@@ -239,7 +240,7 @@ pub trait SandboxBackend: Send + 'static {
     /// as safely runnable.
     async fn snapshot(
         &mut self,
-        direct: Option<std::path::PathBuf>,
+        directive: CaptureDirective,
     ) -> SandboxCaptureResult<CapturedSandboxSnapshot>;
 
     /// Capture a persistent snapshot from a sandbox without changing its run
@@ -258,9 +259,9 @@ pub trait SandboxBackend: Send + 'static {
     /// the sandbox as safely runnable.
     async fn snapshot_no_resume(
         &mut self,
-        direct: Option<std::path::PathBuf>,
+        directive: CaptureDirective,
     ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
-        self.snapshot(direct).await
+        self.snapshot(directive).await
     }
 
     /// Fork this running sandbox into ready child backends.

@@ -90,13 +90,13 @@ impl SnapshotManager {
         self.shared_fs.is_some()
     }
 
-    /// Direct-publish target for a memory layer, if the backend supports it.
-    pub fn direct_publish_layer_path(
+    /// Capture-time directives for a memory layer, if the backend supports any.
+    pub fn capture_directive(
         &self,
         store: SnapshotStore,
         id: &SnapshotId,
-    ) -> Option<std::path::PathBuf> {
-        self.resolve_repository(store).direct_publish_layer_path(id)
+    ) -> crate::snapshot::repository::interfaces::CaptureDirective {
+        self.resolve_repository(store).capture_directive(id)
     }
 
     /// Clean up a partially written direct-publish path.

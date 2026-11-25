@@ -1233,20 +1233,21 @@ impl Sandboxes<()> for ApiImpl {
         };
 
         let snapshot_id = SnapshotId::generate();
-        let direct_target = if ConfigManager::global_config().memory_snapshot.mirror_enable
-            && ConfigManager::global_config().memory_snapshot.compression_enabled
+        let mut directive = self
+            .snapshot_manager
+            .capture_directive(store, &snapshot_id);
+        if !(ConfigManager::global_config().memory_snapshot.mirror_enable
+            && ConfigManager::global_config().memory_snapshot.compression_enabled)
         {
-            self.snapshot_manager
-                .direct_publish_layer_path(store, &snapshot_id)
-        } else {
-            None
-        };
+            directive.direct_layer_path = None;
+        }
+        let direct_target = directive.direct_layer_path.clone();
 
         let capture_result = timer
             .time(
                 "capture",
                 self.orchestrator
-                    .capture_snapshot_with_direct(sandbox_id, direct_target.clone()),
+                    .capture_snapshot_with_directive(sandbox_id, directive),
             )
             .await;
         if capture_result.is_err() && direct_target.is_some() {

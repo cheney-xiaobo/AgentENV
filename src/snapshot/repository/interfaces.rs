@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -8,6 +9,34 @@ use crate::snapshot::types::{
     RunnableSnapshot, SnapshotId, SnapshotPublishMetadata, SnapshotRecord, SnapshotSourceKind,
     TemplateBuildErrorReason, TemplateBuildStatus,
 };
+
+/// Capture-time directives supplied by the repository backend.
+///
+/// `direct_layer_path` asks capture to write the memory layer straight to its
+/// final backend path (shared_fs). `hash_memory_layer` asks capture to compute
+/// the memory layer digest while writing it, so publish can skip a full re-read
+/// even when the layer stays local (OSS).
+#[derive(Clone, Debug, Default)]
+pub struct CaptureDirective {
+    pub direct_layer_path: Option<PathBuf>,
+    pub hash_memory_layer: bool,
+}
+
+impl CaptureDirective {
+    pub fn direct(path: PathBuf) -> Self {
+        Self {
+            direct_layer_path: Some(path),
+            hash_memory_layer: false,
+        }
+    }
+
+    pub fn hash_only() -> Self {
+        Self {
+            direct_layer_path: None,
+            hash_memory_layer: true,
+        }
+    }
+}
 
 /// Snapshot record list filter.
 ///
@@ -174,11 +203,11 @@ pub trait SnapshotRepository: Send + Sync {
         reason: TemplateBuildErrorReason,
     ) -> RepositoryResult<()>;
 
-    /// Final path of the memory layer when capture writes it directly to
-    /// the backend. `None` means this backend does not support direct
-    /// publish and capture must keep the local artifact.
-    fn direct_publish_layer_path(&self, _id: &SnapshotId) -> Option<std::path::PathBuf> {
-        None
+    /// Capture-time directives for this backend.
+    ///
+    /// Defaults to no direct publish and no capture-time hashing.
+    fn capture_directive(&self, _id: &SnapshotId) -> CaptureDirective {
+        CaptureDirective::default()
     }
 
     /// Best-effort cleanup of a direct-publish path after a failed capture.

@@ -23,6 +23,7 @@ use super::backend::{
 };
 use super::{FreshSandboxBuildSpec, SandboxCaptureError, SandboxLaunchConfig};
 use crate::sandbox::CustomExtensionParams;
+use crate::snapshot::repository::interfaces::CaptureDirective;
 use crate::snapshot::RunnableSnapshot;
 
 #[derive(Debug)]
@@ -305,7 +306,7 @@ impl SandboxBackend for MockSandboxBackend {
 
     async fn snapshot(
         &mut self,
-        _direct: Option<std::path::PathBuf>,
+        _directive: CaptureDirective,
     ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         self.behavior
             .apply_capture_result(MockOperation::Snapshot)

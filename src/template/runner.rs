@@ -16,6 +16,7 @@ use crate::sandbox::{
     FirecrackerSandbox, FirecrackerSandboxConfig, FirecrackerSnapshotManifest, ProcessHandle,
     ProcessOpts, SandboxExecutor, SandboxLaunchConfig, UblkConfig,
 };
+use crate::snapshot::repository::interfaces::CaptureDirective;
 use crate::snapshot::{
     CommandContext, RunnableSnapshot, SnapshotAlias, SnapshotId, SnapshotRuntimeVersions,
     StartupCommand,
@@ -231,7 +232,9 @@ impl TemplateBuildRunner {
                         let runtime_versions = SnapshotRuntimeVersions::probe(&sandbox).await?;
 
                         debug!("capturing template snapshot");
-                        let (_, manifest) = sandbox.pause_to_dir(&output_dir, None).await?;
+                        let (_, manifest) = sandbox
+                            .pause_to_dir(&output_dir, CaptureDirective::default())
+                            .await?;
                         debug!("template snapshot captured");
 
                         Ok(TemplateBuildExecution {

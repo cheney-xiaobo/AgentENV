@@ -21,6 +21,7 @@ use crate::sandbox::{
     SandboxCaptureResult, SandboxForkSpec, SandboxLaunchConfig, SandboxNetworkPolicy,
     SandboxRuntimeInfo,
 };
+use crate::snapshot::repository::interfaces::CaptureDirective;
 use crate::snapshot::SnapshotRuntimeVersions;
 use crate::types::{bytes_to_mib_ceil, SandboxId, SandboxResources};
 
@@ -1484,19 +1485,19 @@ where
         self: &Arc<Self>,
         sandbox_id: SandboxId,
     ) -> Result<SnapshotCaptureResult> {
-        self.capture_snapshot_with_direct(sandbox_id, None).await
+        self.capture_snapshot_with_directive(sandbox_id, CaptureDirective::default())
+            .await
     }
 
-    /// Capture a snapshot, optionally mirroring the memory layer directly
-    /// into its final backend path.
-    pub async fn capture_snapshot_with_direct(
+    /// Capture a snapshot with backend-provided capture directives.
+    pub async fn capture_snapshot_with_directive(
         self: &Arc<Self>,
         sandbox_id: SandboxId,
-        direct: Option<std::path::PathBuf>,
+        directive: CaptureDirective,
     ) -> Result<SnapshotCaptureResult> {
         let this = Arc::clone(self);
         self.run_cancellation_safe("snapshot", sandbox_id, async move {
-            this.capture_snapshot_inner(sandbox_id, direct).await
+            this.capture_snapshot_inner(sandbox_id, directive).await
         })
         .await
     }
@@ -1509,7 +1510,7 @@ where
     async fn capture_snapshot_inner(
         self: Arc<Self>,
         sandbox_id: SandboxId,
-        direct: Option<std::path::PathBuf>,
+        directive: CaptureDirective,
     ) -> Result<SnapshotCaptureResult> {
         self.ensure_accepting_lifecycle_operations()?;
 
@@ -1549,7 +1550,7 @@ where
         // snapshot() (pause→capture→resume); Paused uses snapshot_no_resume()
         // so the source stays paused throughout capture.
         let snapshot_result = self
-            .capture_snapshot_from_running_or_paused(&sandbox_id, original_state, direct)
+            .capture_snapshot_from_running_or_paused(&sandbox_id, original_state, directive)
             .await;
 
         // For Running sandboxes, acquire the live handle for rollback/stop on
@@ -1647,7 +1648,7 @@ where
         self: &Arc<Self>,
         sandbox_id: &SandboxId,
         original_state: SandboxState,
-        direct: Option<std::path::PathBuf>,
+        directive: CaptureDirective,
     ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         if original_state == SandboxState::Paused {
             return self.capture_snapshot_from_paused_state(sandbox_id).await;
@@ -1663,7 +1664,7 @@ where
             )));
         };
         let mut sandbox = handle.lock().await;
-        sandbox.snapshot(direct).await
+        sandbox.snapshot(directive).await
     }
 
     /// Build a [`CapturedSandboxSnapshot`] from the persisted paused state

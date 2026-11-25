@@ -148,6 +148,15 @@ fn fallback_to_object_storage_would_mix_sources(
 
 #[async_trait]
 impl SnapshotRepository for OssSnapshotRepository {
+    /// OSS keeps the memory layer local until publish, but asks capture to
+    /// hash it while writing so publish does not have to read it again.
+    fn capture_directive(
+        &self,
+        _id: &SnapshotId,
+    ) -> crate::snapshot::repository::interfaces::CaptureDirective {
+        crate::snapshot::repository::interfaces::CaptureDirective::hash_only()
+    }
+
     async fn create(&self, record: SnapshotRecord) -> RepositoryResult<SnapshotRecord> {
         if !matches!(record.source, SnapshotSource::Template { .. }) {
             return Err(RepositoryError::InvalidRequest {
