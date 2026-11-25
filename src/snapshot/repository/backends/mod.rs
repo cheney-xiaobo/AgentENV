@@ -116,6 +116,7 @@ fn build_backend_parts(
                 shared_cache_root.join("runtime"),
                 overlaybd_layers,
                 p2p_transport,
+                config.memory_snapshot.hash_memory_layer,
             )?
             .into_parts_with_layers())
         }

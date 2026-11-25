@@ -483,6 +483,11 @@ pub struct MemorySnapshotConfig {
     /// matching the existing publish copy path.
     #[config(default = false)]
     pub mirror_fsync: bool,
+    /// Compute the memory-layer digest while capturing, so the OSS publish
+    /// path can skip its full-layer describe. Only affects the OSS backend.
+    /// Set to false to force the describe path (A/B testing / fallback).
+    #[config(default = true, env = "AENV_HASH_MEMORY_LAYER")]
+    pub hash_memory_layer: bool,
     #[config(nested)]
     pub background_download: MemorySnapshotBackgroundDownloadConfig,
 }

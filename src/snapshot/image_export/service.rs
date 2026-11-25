@@ -81,6 +81,7 @@ impl SnapshotImageService {
                     } else {
                         SnapshotImageStoragePolicy::ObjectStorage
                     };
+                    let hash_memory_layer = config.memory_snapshot.hash_memory_layer;
                     let config = oss::NormalizedOssConfig::new(oss_config, policy)?;
                     let client = Arc::new(oss::OssClient::new(
                         config.bucket().to_string(),
@@ -93,6 +94,7 @@ impl SnapshotImageService {
                     let repository = Arc::new(oss::OssSnapshotRepository::new(
                         Arc::clone(&client),
                         config.snapshot_image_storage(),
+                        hash_memory_layer,
                     ));
                     (repository, ManagedLayerLocator::Oss { client })
                 }
