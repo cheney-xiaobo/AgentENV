@@ -82,7 +82,6 @@ impl SnapshotImageService {
                         SnapshotImageStoragePolicy::ObjectStorage
                     };
                     let hash_memory_layer = config.memory_snapshot.hash_memory_layer;
-                    let upload_during_capture = config.memory_snapshot.upload_during_capture;
                     let config = oss::NormalizedOssConfig::new(oss_config, policy)?;
                     let client = Arc::new(oss::OssClient::new(
                         config.bucket().to_string(),
@@ -96,7 +95,6 @@ impl SnapshotImageService {
                         Arc::clone(&client),
                         config.snapshot_image_storage(),
                         hash_memory_layer,
-                        upload_during_capture,
                     ));
                     (repository, ManagedLayerLocator::Oss { client })
                 }

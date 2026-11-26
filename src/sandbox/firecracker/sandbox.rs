@@ -987,7 +987,6 @@ impl FirecrackerSandbox {
             memory_output,
             directive.direct_layer_path.as_deref(),
             directive.hash_memory_layer,
-            directive.upload_sink.as_ref(),
         )
         .await;
         drop(_p_compact);

@@ -26,7 +26,6 @@ use super::mirror::{MirrorFile, MirrorHandle, MirrorOutcome};
 use super::process_vm_reader::ProcessVmReader;
 use super::sandbox::managed_snapshot_base;
 use crate::cfg::ConfigManager;
-use crate::snapshot::repository::interfaces::CaptureUploadSink;
 use crate::sandbox::ublk::UblkDevice;
 use crate::sandbox::ublk::{
     compact_layers, create_commit_args, OverlaybdCompactOutput, UblkDeviceManager,
@@ -651,12 +650,11 @@ async fn publish_memory_overlaybd_layer(
     concurrency: usize,
     mirror: Option<&Path>,
     hash_memory_layer: bool,
-    upload_sink: Option<&CaptureUploadSink>,
 ) -> Result<Option<MirrorOutcome>> {
     let lower_tmp = output_path.with_extension("commit.tmp");
     let (output_file, mirror_handle): (Arc<dyn VirtualFile>, Option<MirrorHandle>) =
-        match (mirror, upload_sink, hash_memory_layer) {
-            (Some(remote), _, _) => {
+        match (mirror, hash_memory_layer) {
+            (Some(remote), _) => {
                 let local: Arc<dyn VirtualFile> = Arc::new(
                     LocalFile::new(&lower_tmp).with_context(|| {
                         format!("create temp lower failed: {}", lower_tmp.display())
@@ -671,21 +669,7 @@ async fn publish_memory_overlaybd_layer(
                 )?;
                 (wrapped, Some(handle))
             }
-            (None, Some(sink), _) => {
-                let local: Arc<dyn VirtualFile> = Arc::new(
-                    LocalFile::new(&lower_tmp).with_context(|| {
-                        format!("create temp lower failed: {}", lower_tmp.display())
-                    })?,
-                );
-                let memory_config = &ConfigManager::global_config().memory_snapshot;
-                let (wrapped, handle) = MirrorFile::create_oss(
-                    local,
-                    sink.clone(),
-                    memory_config.mirror_queue_depth,
-                )?;
-                (wrapped, Some(handle))
-            }
-            (None, None, true) => {
+            (None, true) => {
                 let local: Arc<dyn VirtualFile> = Arc::new(
                     LocalFile::new(&lower_tmp).with_context(|| {
                         format!("create temp lower failed: {}", lower_tmp.display())
@@ -696,7 +680,7 @@ async fn publish_memory_overlaybd_layer(
                     MirrorFile::create_hash_only(local, memory_config.mirror_queue_depth)?;
                 (wrapped, Some(handle))
             }
-            (None, None, false) => (
+            (None, false) => (
                 Arc::new(
                     LocalFile::new(&lower_tmp).with_context(|| {
                         format!("create temp lower failed: {}", lower_tmp.display())
@@ -731,19 +715,26 @@ async fn publish_memory_overlaybd_layer(
     let Some(handle) = mirror_handle else {
         return Ok(None);
     };
-    let (wait_label, fallback_label) = if handle.is_oss() {
-        ("capture.mem.oss.wait", "capture.mem.oss.fallback")
-    } else if handle.is_hash_only() {
-        ("capture.mem.hash.wait", "capture.mem.hash.fallback")
+    let hash_only = handle.is_hash_only();
+    let wait_label = if hash_only {
+        "capture.mem.hash.wait"
     } else {
-        ("capture.mem.mirror.wait", "capture.mem.mirror.fallback")
+        "capture.mem.mirror.wait"
     };
     let _p_wait = crate::observability::stage_probe::StageProbe::start(wait_label, "");
     match handle.finish().await {
         Ok(outcome) => Ok(Some(outcome)),
         Err(err) => {
             warn!(error = ?err, "memory layer side-channel failed; falling back to local publish");
-            crate::observability::stage_probe::emit(fallback_label, 1, "");
+            crate::observability::stage_probe::emit(
+                if hash_only {
+                    "capture.mem.hash.fallback"
+                } else {
+                    "capture.mem.mirror.fallback"
+                },
+                1,
+                "",
+            );
             Ok(None)
         }
     }
@@ -841,7 +832,6 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
     mode: OverlaybdCompactOutput,
     mirror: Option<&Path>,
     hash_memory_layer: bool,
-    upload_sink: Option<&CaptureUploadSink>,
 ) -> Result<(PathBuf, u64, Option<MirrorOutcome>)> {
     overlaybd::compact_metrics::reset();
 
@@ -862,7 +852,6 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
         DIRECT_MEMORY_SNAPSHOT_COMPACTION_CONCURRENCY,
         mirror,
         hash_memory_layer,
-        upload_sink,
     )
     .await
     .context("compact dirty memory ranges as overlaybd layer")?;
@@ -1366,7 +1355,6 @@ mod tests {
             1,
             None,
             false,
-            None,
         )
         .await
         .err()

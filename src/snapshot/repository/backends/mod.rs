@@ -117,7 +117,6 @@ fn build_backend_parts(
                 overlaybd_layers,
                 p2p_transport,
                 config.memory_snapshot.hash_memory_layer,
-                config.memory_snapshot.upload_during_capture,
             )?
             .into_parts_with_layers())
         }
