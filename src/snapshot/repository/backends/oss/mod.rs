@@ -47,6 +47,7 @@ impl OssBackend {
             local_image_services_from_global_config().overlaybd_layers,
             None,
             true,
+            false,
         )
     }
 
@@ -59,6 +60,7 @@ impl OssBackend {
         store: Arc<dyn OverlaybdLayerStore>,
         p2p_transport: Option<Arc<dyn P2pTransport>>,
         hash_memory_layer: bool,
+        upload_during_capture: bool,
     ) -> Result<Self> {
         let (repository, layers, runtime_resolver) = Self::build_parts(
             config,
@@ -68,6 +70,7 @@ impl OssBackend {
             store,
             p2p_transport,
             hash_memory_layer,
+            upload_during_capture,
         )?;
         Ok(Self {
             repository,
@@ -87,6 +90,7 @@ impl OssBackend {
         store: Arc<dyn OverlaybdLayerStore>,
         p2p_transport: Option<Arc<dyn P2pTransport>>,
         hash_memory_layer: bool,
+        upload_during_capture: bool,
     ) -> Result<super::BackendParts> {
         let config = NormalizedOssConfig::new(config, snapshot_image_storage)?;
         let managed_layers_repo_blob_url = config.managed_layers_repo_blob_url();
@@ -103,6 +107,7 @@ impl OssBackend {
             Arc::clone(&client),
             config.snapshot_image_storage(),
             hash_memory_layer,
+            upload_during_capture,
         ));
         let repository: Arc<dyn SnapshotRepository> =
             concrete.clone() as Arc<dyn SnapshotRepository>;

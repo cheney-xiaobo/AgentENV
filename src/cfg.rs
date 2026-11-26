@@ -488,6 +488,11 @@ pub struct MemorySnapshotConfig {
     /// Set to false to force the describe path (A/B testing / fallback).
     #[config(default = true, env = "AENV_HASH_MEMORY_LAYER")]
     pub hash_memory_layer: bool,
+    /// Stream the memory layer to OSS while capture is still writing it (P2).
+    /// The object is uploaded to a temp key, hashed in order, then promoted to
+    /// `managed-layers/<digest>` with a server-side copy. Default off.
+    #[config(default = false, env = "AENV_UPLOAD_DURING_CAPTURE")]
+    pub upload_during_capture: bool,
     #[config(nested)]
     pub background_download: MemorySnapshotBackgroundDownloadConfig,
 }

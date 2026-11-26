@@ -10,16 +10,61 @@ use crate::snapshot::types::{
     TemplateBuildErrorReason, TemplateBuildStatus,
 };
 
+/// Streaming writer used by capture-time remote uploads.
+///
+/// Implementations must accept chunks in strictly increasing offset order and
+/// abort the multipart upload when dropped without `close`.
+#[async_trait]
+pub trait CaptureUploadWriter: Send {
+    async fn write_chunk(&mut self, data: bytes::Bytes) -> anyhow::Result<()>;
+    async fn close(self: Box<Self>) -> anyhow::Result<()>;
+}
+
+/// Remote object-store operations needed by a capture-time upload sink.
+#[async_trait]
+pub trait CaptureUploadClient: Send + Sync {
+    async fn open_writer(&self, key: &str) -> anyhow::Result<Box<dyn CaptureUploadWriter>>;
+    /// Copy `src` to the content-addressed `dst` key.
+    async fn copy_object(&self, src: &str, dst: &str) -> anyhow::Result<()>;
+    async fn delete_object(&self, key: &str) -> anyhow::Result<()>;
+}
+
+/// Upload the memory layer while capture is still writing it.
+///
+/// The layer is streamed to a temporary key, hashed in order, then copied to
+/// `managed-layers/<digest>` once the stream completes. Publish then finds the
+/// content-addressed object already present and skips its own upload.
+#[derive(Clone)]
+pub struct CaptureUploadSink {
+    /// Prefix for the temporary multipart key; a unique suffix is appended per
+    /// capture so concurrent snapshots never share a key.
+    pub temp_key_prefix: String,
+    /// Prefix for the final content-addressed key (usually `managed-layers/`).
+    pub final_key_prefix: String,
+    pub client: Arc<dyn CaptureUploadClient>,
+}
+
+impl std::fmt::Debug for CaptureUploadSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaptureUploadSink")
+            .field("temp_key_prefix", &self.temp_key_prefix)
+            .field("final_key_prefix", &self.final_key_prefix)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Capture-time directives supplied by the repository backend.
 ///
 /// `direct_layer_path` asks capture to write the memory layer straight to its
 /// final backend path (shared_fs). `hash_memory_layer` asks capture to compute
 /// the memory layer digest while writing it, so publish can skip a full re-read
-/// even when the layer stays local (OSS).
+/// even when the layer stays local (OSS). `upload_sink` additionally streams
+/// the layer to remote storage during capture (OSS P2).
 #[derive(Clone, Debug, Default)]
 pub struct CaptureDirective {
     pub direct_layer_path: Option<PathBuf>,
     pub hash_memory_layer: bool,
+    pub upload_sink: Option<CaptureUploadSink>,
 }
 
 impl CaptureDirective {
@@ -27,6 +72,7 @@ impl CaptureDirective {
         Self {
             direct_layer_path: Some(path),
             hash_memory_layer: false,
+            upload_sink: None,
         }
     }
 
@@ -34,6 +80,7 @@ impl CaptureDirective {
         Self {
             direct_layer_path: None,
             hash_memory_layer: true,
+            upload_sink: None,
         }
     }
 }

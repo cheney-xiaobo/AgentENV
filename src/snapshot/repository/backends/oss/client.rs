@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{stream, TryStreamExt};
 use object_store_operator::{
@@ -17,6 +18,7 @@ use tracing::info;
 use url::Url;
 
 use crate::observability::prometheus::MetricGuard;
+use crate::snapshot::repository::interfaces::{CaptureUploadClient, CaptureUploadWriter};
 
 /// Multipart part size for streaming file uploads. S3/OSS caps a multipart
 /// upload at 10,000 parts, so this bounds the largest uploadable object
@@ -289,6 +291,39 @@ impl OssClient {
         }
     }
 
+    /// Open a multipart writer for capture-time streaming uploads.
+    pub(crate) async fn open_capture_writer(
+        &self,
+        key: &str,
+    ) -> Result<Box<dyn CaptureUploadWriter>> {
+        let state = self.ensure_fresh_operator().await?;
+        let oss_key = self.full_key(key);
+        let writer = state
+            .operator()
+            .writer_with(&oss_key)
+            .chunk(CHUNK_SIZE)
+            .concurrent(UPLOAD_CONCURRENCY)
+            .await
+            .with_context(|| format!("open oss capture writer '{key}'"))?;
+        Ok(Box::new(OssCaptureWriter {
+            writer: Some(writer),
+        }))
+    }
+
+    /// Server-side copy, used to promote a capture-time temp object to its
+    /// content-addressed key without re-uploading the bytes.
+    pub(crate) async fn copy_object(&self, src: &str, dst: &str) -> Result<()> {
+        let src_key = self.full_key(src);
+        let dst_key = self.full_key(dst);
+        self.run_with_operator(|operator| {
+            let src_key = src_key.clone();
+            let dst_key = dst_key.clone();
+            async move { operator.copy(&src_key, &dst_key).await }
+        })
+        .await
+        .with_context(|| format!("oss copy '{src}' -> '{dst}'"))
+    }
+
     /// Delete a single object. Idempotent – missing objects are not errors.
     pub(crate) async fn delete(&self, key: &str) -> Result<()> {
         self.run_with_key(key, |operator, key| async move {
@@ -383,6 +418,51 @@ impl OssClient {
         );
         *self.cached_operator.write().await = Some(entry.clone());
         Ok(entry)
+    }
+}
+
+struct OssCaptureWriter {
+    writer: Option<opendal::Writer>,
+}
+
+#[async_trait]
+impl CaptureUploadWriter for OssCaptureWriter {
+    async fn write_chunk(&mut self, data: Bytes) -> Result<()> {
+        let writer = self
+            .writer
+            .as_mut()
+            .context("oss capture writer is already closed")?;
+        writer
+            .write(data)
+            .await
+            .context("write oss capture chunk")
+    }
+
+    async fn close(mut self: Box<Self>) -> Result<()> {
+        let mut writer = self
+            .writer
+            .take()
+            .context("oss capture writer is already closed")?;
+        writer
+            .close()
+            .await
+            .map(|_| ())
+            .context("close oss capture writer")
+    }
+}
+
+#[async_trait]
+impl CaptureUploadClient for OssClient {
+    async fn open_writer(&self, key: &str) -> Result<Box<dyn CaptureUploadWriter>> {
+        self.open_capture_writer(key).await
+    }
+
+    async fn copy_object(&self, src: &str, dst: &str) -> Result<()> {
+        self.copy_object(src, dst).await
+    }
+
+    async fn delete_object(&self, key: &str) -> Result<()> {
+        self.delete(key).await
     }
 }
 

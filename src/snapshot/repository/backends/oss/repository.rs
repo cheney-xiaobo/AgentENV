@@ -42,6 +42,7 @@ pub(crate) struct OssSnapshotRepository {
     client: Arc<OssClient>,
     snapshot_image_storage: SnapshotImageStoragePolicy,
     hash_memory_layer: bool,
+    upload_during_capture: bool,
     acr_exporter: AcrDiskImageExporter,
 }
 
@@ -76,11 +77,13 @@ impl OssSnapshotRepository {
         client: Arc<OssClient>,
         snapshot_image_storage: SnapshotImageStoragePolicy,
         hash_memory_layer: bool,
+        upload_during_capture: bool,
     ) -> Self {
         Self {
             client,
             snapshot_image_storage,
             hash_memory_layer,
+            upload_during_capture,
             acr_exporter: AcrDiskImageExporter::new(),
         }
     }
@@ -179,13 +182,28 @@ impl SnapshotRepository for OssSnapshotRepository {
     /// hash it while writing so publish does not have to read it again.
     fn capture_directive(
         &self,
-        _id: &SnapshotId,
+        id: &SnapshotId,
     ) -> crate::snapshot::repository::interfaces::CaptureDirective {
-        if self.hash_memory_layer {
-            crate::snapshot::repository::interfaces::CaptureDirective::hash_only()
+        use crate::snapshot::repository::interfaces::{
+            CaptureDirective, CaptureUploadClient, CaptureUploadSink,
+        };
+        let mut directive = if self.hash_memory_layer {
+            CaptureDirective::hash_only()
         } else {
-            crate::snapshot::repository::interfaces::CaptureDirective::default()
+            CaptureDirective::default()
+        };
+        if self.upload_during_capture {
+            // The sink hashes the stream itself, so the digest is always
+            // available at publish time even if the upload later fails.
+            directive.hash_memory_layer = true;
+            let client: Arc<dyn CaptureUploadClient> = self.client.clone();
+            directive.upload_sink = Some(CaptureUploadSink {
+                temp_key_prefix: format!("capture-tmp/{id}/"),
+                final_key_prefix: "managed-layers/".to_string(),
+                client,
+            });
         }
+        directive
     }
 
     async fn create(&self, record: SnapshotRecord) -> RepositoryResult<SnapshotRecord> {
@@ -1587,6 +1605,7 @@ mod tests {
             Arc::new(client),
             SnapshotImageStoragePolicy::ObjectStorage,
             true,
+            false,
         )
     }
 
