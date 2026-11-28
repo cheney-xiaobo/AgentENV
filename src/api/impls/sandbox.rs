@@ -30,6 +30,29 @@ use super::attached_drives::resolve_attached_drives;
 use super::pagination::PaginationCursor;
 use super::ApiImpl;
 
+fn snapshot_store_from_request(
+    snapshot_manager: &crate::snapshot::SnapshotManager,
+    raw: Option<&str>,
+) -> Result<crate::snapshot::SnapshotStore, models::Error> {
+    match raw {
+        None | Some("default") => Ok(crate::snapshot::SnapshotStore::Default),
+        Some("shared_fs") => {
+            if snapshot_manager.shared_fs_enabled() {
+                Ok(crate::snapshot::SnapshotStore::SharedFs)
+            } else {
+                Err(ApiImpl::error(
+                    400,
+                    "snapshotStore 'shared_fs' is not enabled on this server".to_string(),
+                ))
+            }
+        }
+        Some(other) => Err(ApiImpl::error(
+            400,
+            format!("unknown snapshotStore '{}'", other),
+        )),
+    }
+}
+
 fn sandbox_not_found(id: impl Into<String>) -> models::Error {
     ApiImpl::error(404, format!("sandbox {} not found", id.into()))
 }
@@ -627,11 +650,25 @@ impl Sandboxes<()> for ApiImpl {
         body: &models::NewSandbox,
     ) -> Result<SandboxesPostResponse, ()> {
         let timer = SandboxStageTimer::new("create_warm");
+        let store = match snapshot_store_from_request(
+            &self.snapshot_manager,
+            body.snapshot_store.as_deref(),
+        ) {
+            Ok(store) => store,
+            Err(error) => {
+                return Ok(SandboxesPostResponse::Status400_BadRequest(error));
+            }
+        };
         let snapshot = match timer
-            .time(
-                "load_snapshot",
-                self.snapshot_manager.load_runnable(&body.template_id),
-            )
+            .time("load_snapshot", async {
+                let _p = crate::observability::stage_probe::StageProbe::start(
+                    "api.load_runnable_from",
+                    format!("store={store:?} template={}", body.template_id),
+                );
+                self.snapshot_manager
+                    .load_runnable_from(store, &body.template_id)
+                    .await
+            })
             .await
         {
             Ok(Some(snapshot)) => snapshot,
@@ -712,10 +749,14 @@ impl Sandboxes<()> for ApiImpl {
             start_paused,
         };
 
-        match timer
-            .time("create_sandbox", self.orchestrator.create_sandbox(request))
-            .await
-        {
+        let create_fut = async {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "api.orchestrator_create",
+                format!("store={store:?}"),
+            );
+            self.orchestrator.create_sandbox(request).await
+        };
+        match timer.time("create_sandbox", create_fut).await {
             Ok(metadata) => {
                 let sandbox_id = metadata.id.to_string();
                 Ok(
@@ -1181,10 +1222,39 @@ impl Sandboxes<()> for ApiImpl {
             None => None,
         };
 
-        let capture = match timer
-            .time("capture", self.orchestrator.capture_snapshot(sandbox_id))
-            .await
+        let store = match snapshot_store_from_request(
+            &self.snapshot_manager,
+            body.snapshot_store.as_deref(),
+        ) {
+            Ok(store) => store,
+            Err(error) => {
+                return Ok(SandboxesSandboxIdSnapshotsPostResponse::Status400_BadRequest(error));
+            }
+        };
+
+        let snapshot_id = SnapshotId::generate();
+        let mut directive = self
+            .snapshot_manager
+            .capture_directive(store, &snapshot_id);
+        if !(ConfigManager::global_config().memory_snapshot.mirror_enable
+            && ConfigManager::global_config().memory_snapshot.compression_enabled)
         {
+            directive.direct_layer_path = None;
+        }
+        let direct_target = directive.direct_layer_path.clone();
+
+        let capture_result = timer
+            .time(
+                "capture",
+                self.orchestrator
+                    .capture_snapshot_with_directive(sandbox_id, directive),
+            )
+            .await;
+        if capture_result.is_err() && direct_target.is_some() {
+            self.snapshot_manager
+                .cleanup_direct_publish(store, &snapshot_id);
+        }
+        let capture = match capture_result {
             Ok(capture) => capture,
             Err(OrchestratorError::SandboxNotFound(id)) => {
                 return Ok(SandboxesSandboxIdSnapshotsPostResponse::Status404_NotFound(
@@ -1211,9 +1281,10 @@ impl Sandboxes<()> for ApiImpl {
         let published = match timer
             .time(
                 "publish",
-                self.snapshot_manager.publish_captured(
+                self.snapshot_manager.publish_captured_from(
+                    store,
                     SnapshotPublishMetadata {
-                        id: SnapshotId::generate(),
+                        id: snapshot_id.clone(),
                         alias: alias.clone(),
                         source: SnapshotPublishSource::Sandbox {
                             source_sandbox_id: capture.metadata.id.to_string(),

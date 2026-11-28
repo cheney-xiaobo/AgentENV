@@ -36,6 +36,7 @@ use crate::sandbox::backend::{
     SandboxRuntimeInfo,
 };
 use crate::sandbox::envd::EnvdInstance;
+use crate::snapshot::repository::interfaces::CaptureDirective;
 use crate::sandbox::extra_drive::{
     prepare_extra_drives, DriveMount, ExtraDrive, ExtraDrivePrepareMode, ROOTFS_DRIVE_ID,
     USER_ROOTFS_DRIVE_ID,
@@ -313,9 +314,13 @@ impl SandboxBackend for FirecrackerSandbox {
         artifact_root: Option<&Path>,
     ) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>> {
         let pause_result = match artifact_root {
-            Some(artifact_root) => FirecrackerSandbox::pause_to_dir(self, artifact_root)
-                .await
-                .map(|(snapshot_config, _)| snapshot_config),
+            Some(artifact_root) => FirecrackerSandbox::pause_to_dir(
+                self,
+                artifact_root,
+                CaptureDirective::default(),
+            )
+            .await
+            .map(|(snapshot_config, _)| snapshot_config),
             None => FirecrackerSandbox::pause(self).await,
         };
         let snapshot_config = match pause_result {
@@ -336,14 +341,17 @@ impl SandboxBackend for FirecrackerSandbox {
         Ok(Arc::new(FirecrackerPausedState::new(snapshot_config)))
     }
 
-    async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+    async fn snapshot(
+        &mut self,
+        directive: CaptureDirective,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         let live_snapshot_root = self
             .live_snapshot_root()
             .await
             .map_err(SandboxCaptureError::from)?;
         let snapshot_dir = live_snapshot_root.path().join(Uuid::now_v7().to_string());
 
-        let (_, manifest) = match self.pause_to_dir(&snapshot_dir).await {
+        let (_, manifest) = match self.pause_to_dir(&snapshot_dir, directive).await {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 let snapshot_err = SandboxCaptureError::from(err);
@@ -376,7 +384,10 @@ impl SandboxBackend for FirecrackerSandbox {
     /// VM paused. For a `Running` sandbox, the implementation falls back to
     /// the standard [`snapshot`](Self::snapshot) behavior (pause→capture→resume)
     /// so it remains safe to call from a running source.
-    async fn snapshot_no_resume(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+    async fn snapshot_no_resume(
+        &mut self,
+        directive: CaptureDirective,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         // If the microVM is currently paused, we capture directly without
         // any resume at the end so the source stays paused.
         let live_snapshot_root = self
@@ -385,7 +396,7 @@ impl SandboxBackend for FirecrackerSandbox {
             .map_err(SandboxCaptureError::from)?;
         let snapshot_dir = live_snapshot_root.path().join(Uuid::now_v7().to_string());
 
-        let (_, manifest) = match self.pause_to_dir(&snapshot_dir).await {
+        let (_, manifest) = match self.pause_to_dir(&snapshot_dir, directive).await {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 let snapshot_err = SandboxCaptureError::from(err);
@@ -672,12 +683,18 @@ impl FirecrackerSandbox {
         let Some(envd_instance) = self.envd_instance.as_ref() else {
             return Err(anyhow::anyhow!("envd instance not initialized"));
         };
-        envd_instance
-            .wait_for_ready(
-                self.runtime_policy.envd_timeout,
-                self.runtime_policy.envd_poll_interval,
-            )
-            .await?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "ready.envd_wait",
+                "wait_for_ready",
+            );
+            envd_instance
+                .wait_for_ready(
+                    self.runtime_policy.envd_timeout,
+                    self.runtime_policy.envd_poll_interval,
+                )
+                .await?;
+        }
         if let Some(device_key) = &self.mem_snapshot_image_config_path {
             // envd is up: release held background downloads for this memory
             // device. Best-effort — downloads would also start after the
@@ -692,6 +709,10 @@ impl FirecrackerSandbox {
                 .notify_sandbox_ready(device_key)
                 .await;
         }
+        let _p = crate::observability::stage_probe::StageProbe::start(
+            "ready.envd_init",
+            "wait_for_ready",
+        );
         envd_instance
             .init(
                 self.launch.common().env_vars.clone(),
@@ -722,7 +743,9 @@ impl FirecrackerSandbox {
         snapshot_root.prepare().await?;
         let snapshot_dir = snapshot_root.path().join(Uuid::now_v7().to_string());
 
-        let (mut snapshot, _) = self.pause_to_dir(&snapshot_dir).await?;
+        let (mut snapshot, _) = self
+            .pause_to_dir(&snapshot_dir, CaptureDirective::default())
+            .await?;
         snapshot.managed_snapshot_root = Some(snapshot_root);
 
         Ok(snapshot)
@@ -733,15 +756,30 @@ impl FirecrackerSandbox {
     pub async fn pause_to_dir(
         &mut self,
         snapshot_dir: &Path,
+        directive: CaptureDirective,
     ) -> Result<(FirecrackerSnapshotConfig, FirecrackerSnapshotManifest)> {
+        let _p_total = crate::observability::stage_probe::StageProbe::start(
+            "capture.total",
+            format!(
+                "direct={} hash={}",
+                directive.direct_layer_path.is_some(),
+                directive.hash_memory_layer
+            ),
+        );
         debug!(snapshot_dir = %snapshot_dir.display(), "pausing sandbox");
-        self.fc_instance.pause().await?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start("capture.pause", "");
+            self.fc_instance.pause().await?;
+        }
 
-        tokio::fs::create_dir_all(snapshot_dir)
-            .await
-            .with_context(|| format!("create snapshot dir {}", snapshot_dir.display()))?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start("capture.dir_setup", "");
+            tokio::fs::create_dir_all(snapshot_dir)
+                .await
+                .with_context(|| format!("create snapshot dir {}", snapshot_dir.display()))?;
+        }
 
-        let snapshot_result = self.snapshot_to_dir(snapshot_dir).await;
+        let snapshot_result = self.snapshot_to_dir(snapshot_dir, &directive).await;
         match snapshot_result {
             Ok(snapshot) => Ok(snapshot),
             Err(err) => {
@@ -754,13 +792,19 @@ impl FirecrackerSandbox {
     async fn snapshot_to_dir(
         &self,
         snapshot_dir: &Path,
+        directive: &CaptureDirective,
     ) -> Result<(FirecrackerSnapshotConfig, FirecrackerSnapshotManifest)> {
         let vm_state_path = snapshot_dir.join(VM_STATE_FILE_NAME);
         let memory_output = OverlaybdCompactOutput::from_memory_snapshot_config(
             &ConfigManager::global_config().memory_snapshot,
         );
-        let (mem_layer_path, mem_virtual_size) = self
-            .snapshot_memory_to_overlaybd(&vm_state_path, snapshot_dir, memory_output)
+        let (mem_layer_path, mem_virtual_size, mirror_outcome) = self
+            .snapshot_memory_to_overlaybd(
+                &vm_state_path,
+                snapshot_dir,
+                memory_output,
+                directive,
+            )
             .await?;
 
         // Build the memory image config: collect parent layers, make runtime
@@ -772,9 +816,24 @@ impl FirecrackerSandbox {
             }
             LaunchMode::Fresh(_) => None,
         };
+        let (layer_path_for_config, descriptor) = match &mirror_outcome {
+            Some(outcome) if outcome.digest.is_some() => (
+                directive
+                    .direct_layer_path
+                    .clone()
+                    .unwrap_or_else(|| mem_layer_path.clone()),
+                Some(overlaybd::LayerDescriptor {
+                    digest: outcome.digest.clone().unwrap(),
+                    size: outcome.size,
+                }),
+            ),
+            _ => (mem_layer_path.clone(), None),
+        };
+        let _p_cfg = crate::observability::stage_probe::StageProbe::start("capture.mem_config", "");
         let mem_image_config = build_mem_snapshot_image_config(
             resume_mem_image_config_path,
-            &mem_layer_path,
+            &layer_path_for_config,
+            descriptor.as_ref(),
             snapshot_dir,
             memory_output,
         )
@@ -792,6 +851,7 @@ impl FirecrackerSandbox {
                 mem_image_config_path.display()
             )
         })?;
+        drop(_p_cfg);
 
         let mem_overlaybd_config = OverlaybdConfig {
             image_config_path: mem_image_config_path,
@@ -799,6 +859,7 @@ impl FirecrackerSandbox {
             runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
         };
 
+        let _p_rootfs = crate::observability::stage_probe::StageProbe::start("capture.rootfs", "");
         let (base_rootfs_path, rootfs_virtual_size) = if self.uses_overlaybd_ublk() {
             let overlaybd_source = self
                 .launch
@@ -835,10 +896,13 @@ impl FirecrackerSandbox {
                 .context("persist rootfs virtual size for snapshot")?;
             (rootfs_path, size)
         };
+        drop(_p_rootfs);
+        let _p_extra = crate::observability::stage_probe::StageProbe::start("capture.extra_drives", "");
         let snapshot_extra_drives = self
             .snapshot_extra_drives(snapshot_dir)
             .await
             .context("snapshot extra drives to persistent dir")?;
+        drop(_p_extra);
         let mut snapshot_common = self.launch.common().clone();
         snapshot_common.network_policy = self.current_network_policy.clone();
         snapshot_common.custom_extension_params = self.current_custom_extension_params.clone();
@@ -866,6 +930,7 @@ impl FirecrackerSandbox {
         });
         snapshot_common.rootfs_virtual_size = Some(rootfs_virtual_size);
 
+        let _p_manifest = crate::observability::stage_probe::StageProbe::start("capture.manifest", "");
         let manifest = FirecrackerSnapshotManifest::new(
             vm_state_path.clone(),
             mem_overlaybd_config.image_config_path.clone(),
@@ -875,6 +940,7 @@ impl FirecrackerSandbox {
             &snapshot_extra_drives,
         )
         .context("build firecracker snapshot manifest")?;
+        drop(_p_manifest);
 
         let snapshot = FirecrackerSnapshotConfig {
             common: snapshot_common,
@@ -898,24 +964,33 @@ impl FirecrackerSandbox {
         vm_state_path: &Path,
         snapshot_dir: &Path,
         memory_output: OverlaybdCompactOutput,
-    ) -> Result<(PathBuf, u64)> {
+        directive: &CaptureDirective,
+    ) -> Result<(PathBuf, u64, Option<super::mirror::MirrorOutcome>)> {
         let mem_overlaybd_dir = snapshot_dir.join("mem_overlaybd");
         let firecracker_pid = self.fc_instance.pid()?;
+        let _p_vm = crate::observability::stage_probe::StageProbe::start("capture.vm_state", "");
         self.fc_instance
             .create_state_only_snapshot(vm_state_path)
             .await?;
+        drop(_p_vm);
         // `vm_state.bin` now represents this paused VM state. Any later
         // error aborts this direct snapshot attempt and is propagated to
         // the lifecycle caller for recovery.
+        let _p_dirty = crate::observability::stage_probe::StageProbe::start("capture.dirty_ranges", "");
         let dirty_ranges = self.fc_instance.get_dirty_memory_ranges().await?;
-        convert_dirty_memory_to_overlaybd(
+        drop(_p_dirty);
+        let _p_compact = crate::observability::stage_probe::StageProbe::start("capture.compact", "");
+        let compact_result = convert_dirty_memory_to_overlaybd(
             firecracker_pid,
             &dirty_ranges,
             &mem_overlaybd_dir,
             memory_output,
+            directive.direct_layer_path.as_deref(),
+            directive.hash_memory_layer,
         )
-        .await
-        .context("convert dirty memory ranges to overlaybd layer")
+        .await;
+        drop(_p_compact);
+        compact_result.context("convert dirty memory ranges to overlaybd layer")
     }
 
     /// Resume a paused sandbox in-place.
@@ -944,15 +1019,19 @@ impl FirecrackerSandbox {
     pub async fn stop(&mut self) -> Result<()> {
         debug!("stopping firecracker sandbox");
 
-        self.fc_instance
-            .stop(self.runtime_policy.socket_timeout)
-            .await?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.fc_stop", "");
+            self.fc_instance
+                .stop(self.runtime_policy.socket_timeout)
+                .await?;
+        }
 
         // Clear envd instance
         self.envd_instance = None;
 
         // Cleanup ublk device (must happen after FC stop, before network cleanup)
         if let Some(runtime) = self.rootfs_runtime.take() {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.ublk_rootfs", "");
             if let Err(e) = UblkDeviceManager::global()
                 .release_device(&runtime.device)
                 .await
@@ -964,12 +1043,14 @@ impl FirecrackerSandbox {
         // Shared memory device: release explicitly so a following resume for
         // the same memory image cannot race the detached Drop cleanup.
         if let Some(mem_device) = self.mem_ublk_device.take() {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.ublk_mem", "");
             if let Err(e) = mem_device.release().await {
                 warn!(error = %e, "failed to release shared memory ublk device during stop");
             }
         }
 
         for runtime in self.extra_drive_runtimes.drain(..) {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.ublk_extra", "");
             if let Err(e) = UblkDeviceManager::global()
                 .release_device(&runtime.device)
                 .await
@@ -986,6 +1067,7 @@ impl FirecrackerSandbox {
 
         // Cleanup network resources
         if let Some(slot) = self.network_slot.take() {
+            let _p = crate::observability::stage_probe::StageProbe::start("delete.network", "");
             let idx = slot.idx;
             NetworkManager::global()
                 .release(slot)
@@ -1503,26 +1585,38 @@ impl FirecrackerSandbox {
         );
 
         // ── Tools drive: symlink rootfs.ext4 → tools drive (read-only, from snapshot config) ──
-        self.link_tools_drive(&config.common, fc_cwd)?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "resume.link_tools_drive",
+                "start_resume",
+            );
+            self.link_tools_drive(&config.common, fc_cwd)?;
+        }
 
         // ── User image: restore overlaybd via ublk ──
         if config.common.ublk_config.is_some() {
             let user_image_symlink = fc_cwd.join(USER_ROOTFS_DRIVE_PATH);
             let global_cfg_path = global_config.ublk.overlaybd.global_config_path.clone();
             let runtime_dir = fc_cwd.join("overlaybd");
-            let runtime_device = UblkDeviceManager::global()
-                .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
-                    source_image_config: &rootfs_image_config.image_config_path,
-                    global_config: &global_cfg_path,
-                    runtime_dir: &runtime_dir,
-                    read_only: rootfs_image_config.read_only,
-                    runtime_upper_mode: rootfs_image_config.runtime_upper_mode,
-                    requested_virtual_size: Some(rootfs_virtual_size),
-                    known_source_virtual_size: Some(rootfs_virtual_size),
-                    allow_shrink: false,
-                })
-                .await
-                .context("create user image overlaybd runtime device for resume")?;
+            let runtime_device = {
+                let _p = crate::observability::stage_probe::StageProbe::start(
+                    "resume.overlaybd_runtime_device",
+                    format!("config={}", rootfs_image_config.image_config_path.display()),
+                );
+                UblkDeviceManager::global()
+                    .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
+                        source_image_config: &rootfs_image_config.image_config_path,
+                        global_config: &global_cfg_path,
+                        runtime_dir: &runtime_dir,
+                        read_only: rootfs_image_config.read_only,
+                        runtime_upper_mode: rootfs_image_config.runtime_upper_mode,
+                        requested_virtual_size: Some(rootfs_virtual_size),
+                        known_source_virtual_size: Some(rootfs_virtual_size),
+                        allow_shrink: false,
+                    })
+                    .await
+                    .context("create user image overlaybd runtime device for resume")?
+            };
             self.rootfs_image_config_path = Some(rootfs_image_config.image_config_path.clone());
             let device_path = runtime_device.device.device_path().to_path_buf();
             let symlink_result = std::os::unix::fs::symlink(&device_path, &user_image_symlink)
@@ -1548,15 +1642,25 @@ impl FirecrackerSandbox {
         }
 
         // ── Extra drives ──
-        self.prepare_snapshot_backing_drives(&config.common.extra_drives)
-            .await
-            .context("prepare snapshot-backed extra drives for resume")?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "resume.extra_drives",
+                "start_resume",
+            );
+            self.prepare_snapshot_backing_drives(&config.common.extra_drives)
+                .await
+                .context("prepare snapshot-backed extra drives for resume")?;
+        }
 
         // ── Network + Firecracker spawn ──
         let needs_socket_wait = self.network_slot.is_none();
         let interaction_ip = if let Some(slot) = self.network_slot.as_ref() {
             slot.host_interaction_ip
         } else {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "resume.network_spawn",
+                "start_resume",
+            );
             let slot = NetworkManager::global()
                 .allocate_any()
                 .context("Failed to allocate network slot for resume")?;
@@ -1581,6 +1685,10 @@ impl FirecrackerSandbox {
             interaction_ip
         };
         if let Some(slot) = self.network_slot.as_mut() {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "resume.egress_policy",
+                "start_resume",
+            );
             slot.set_egress_policy(config.common.network_policy.as_ref())
                 .context("Failed to configure sandbox egress policy for resume")?;
         }
@@ -1615,22 +1723,35 @@ impl FirecrackerSandbox {
             .memory_snapshot
             .overlaybd_global_config_path
             .clone();
-        let mem_device = UblkDeviceManager::global()
-            .get_or_create_shared_mem(
-                &UblkCreateSpec::Overlaybd {
-                    image_config: config.mem_overlaybd_config.image_config_path.clone(),
-                    global_config: mem_global_config,
-                },
-                config.mem_virtual_size,
-            )
-            .await
-            .context("create or reuse shared memory ublk device for resume")?;
+        let mem_device = {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "resume.mem_ublk_device",
+                format!(
+                    "config={}",
+                    config.mem_overlaybd_config.image_config_path.display()
+                ),
+            );
+            UblkDeviceManager::global()
+                .get_or_create_shared_mem(
+                    &UblkCreateSpec::Overlaybd {
+                        image_config: config.mem_overlaybd_config.image_config_path.clone(),
+                        global_config: mem_global_config,
+                    },
+                    config.mem_virtual_size,
+                )
+                .await
+                .context("create or reuse shared memory ublk device for resume")?
+        };
         let mem_device_path = mem_device.device_path().to_path_buf();
         self.mem_snapshot_image_config_path =
             Some(config.mem_overlaybd_config.image_config_path.clone());
         self.mem_ublk_device = Some(mem_device);
 
         if needs_socket_wait {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "resume.fc_socket_wait",
+                "start_resume",
+            );
             self.fc_instance
                 .wait_for_ready(
                     self.runtime_policy.socket_timeout,
@@ -1639,22 +1760,40 @@ impl FirecrackerSandbox {
                 .await?;
         }
 
-        self.configure_logger(&config.common).await?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "resume.configure_logger",
+                "start_resume",
+            );
+            self.configure_logger(&config.common).await?;
+        }
 
         // Override the network interface to use the new tap0 in our namespace
         let network_overrides = [("eth0", "tap0")];
-        self.fc_instance
-            .load_snapshot_file(
-                &vm_state_src,
-                &mem_device_path,
-                &network_overrides,
-                false,
-                config.common.track_dirty_pages,
-            )
-            .await?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "resume.load_snapshot_file",
+                format!("vm_state={}", vm_state_src.display()),
+            );
+            self.fc_instance
+                .load_snapshot_file(
+                    &vm_state_src,
+                    &mem_device_path,
+                    &network_overrides,
+                    false,
+                    config.common.track_dirty_pages,
+                )
+                .await?;
+        }
 
-        let mmds_metadata = self.mmds_metadata(&config.common);
-        self.fc_instance.set_mmds(&mmds_metadata).await?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "resume.set_mmds",
+                "start_resume",
+            );
+            let mmds_metadata = self.mmds_metadata(&config.common);
+            self.fc_instance.set_mmds(&mmds_metadata).await?;
+        }
 
         // A restored snapshot inherits whatever limiter was active when it was
         // paused, so reconcile against the node's current config while the VM is
@@ -1662,13 +1801,25 @@ impl FirecrackerSandbox {
         // Both buckets are always overwritten (configured or unlimited) so an
         // inherited dimension the current config leaves unset is cleared rather
         // than left unchanged.
-        let reconciled = reconcile_disk_rate_limiter(&config.common.disk_rate_limit)?;
-        self.fc_instance
-            .patch_drive_rate_limiter(USER_ROOTFS_DRIVE_ID, reconciled)
-            .await
-            .context("reconcile disk rate limiter on snapshot resume")?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "resume.patch_rate_limiter",
+                "start_resume",
+            );
+            let reconciled = reconcile_disk_rate_limiter(&config.common.disk_rate_limit)?;
+            self.fc_instance
+                .patch_drive_rate_limiter(USER_ROOTFS_DRIVE_ID, reconciled)
+                .await
+                .context("reconcile disk rate limiter on snapshot resume")?;
+        }
 
-        self.fc_instance.resume().await?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "resume.fc_resume",
+                "start_resume",
+            );
+            self.fc_instance.resume().await?;
+        }
 
         debug!("sandbox restored from snapshot config");
         Ok(())

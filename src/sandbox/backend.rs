@@ -18,6 +18,7 @@ use super::{
     SandboxLaunchConfig, SandboxNetworkPolicy,
 };
 use crate::sandbox::CustomExtensionParams;
+use crate::snapshot::repository::interfaces::CaptureDirective;
 use crate::snapshot::RunnableSnapshot;
 use crate::types::SandboxId;
 
@@ -47,7 +48,9 @@ pub trait PausedSandboxState: Any + fmt::Debug + Send + Sync + 'static {
     /// implement this to publish those artifacts as a snapshot, which is
     /// required for migrating a paused sandbox. Backends that cannot produce
     /// a captured snapshot without a live process return `Err`.
-    fn create_captured_snapshot(&self) -> std::result::Result<CapturedSandboxSnapshot, anyhow::Error> {
+    fn create_captured_snapshot(
+        &self,
+    ) -> std::result::Result<CapturedSandboxSnapshot, anyhow::Error> {
         Err(anyhow::anyhow!(
             "backend does not support capturing a snapshot from a persisted paused state"
         ))
@@ -235,7 +238,10 @@ pub trait SandboxBackend: Send + 'static {
     /// [`SandboxCaptureError::Terminal`] indicates snapshot capture mutated the live
     /// runtime before failing, so callers must not keep treating the sandbox
     /// as safely runnable.
-    async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot>;
+    async fn snapshot(
+        &mut self,
+        directive: CaptureDirective,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot>;
 
     /// Capture a persistent snapshot from a sandbox without changing its run
     /// state at the end.
@@ -251,8 +257,11 @@ pub trait SandboxBackend: Send + 'static {
     /// [`SandboxCaptureError::Terminal`] indicates snapshot capture mutated
     /// the live runtime before failing, so callers must not keep treating
     /// the sandbox as safely runnable.
-    async fn snapshot_no_resume(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
-        self.snapshot().await
+    async fn snapshot_no_resume(
+        &mut self,
+        directive: CaptureDirective,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+        self.snapshot(directive).await
     }
 
     /// Fork this running sandbox into ready child backends.
@@ -428,5 +437,39 @@ pub trait SandboxExecutor: Send {
         opts: &ProcessOpts,
     ) -> Result<ProcessHandle> {
         self.executor()?.start_process(cmd, args, opts).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct UnsupportedPausedState;
+
+    impl PausedSandboxState for UnsupportedPausedState {
+        fn encode(&self) -> Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+
+        fn runtime_artifacts(&self) -> RuntimeArtifactSet {
+            RuntimeArtifactSet::empty()
+        }
+        // Intentionally does not override create_captured_snapshot().
+    }
+
+    #[test]
+    fn paused_state_default_capture_is_unsupported() {
+        // NOTE: CapturedSandboxSnapshot does not implement Debug, so
+        // `.unwrap_err()` would not compile; match explicitly.
+        let err = match UnsupportedPausedState.create_captured_snapshot() {
+            Ok(_) => panic!("default paused capture should be unsupported"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("does not support capturing a snapshot from a persisted paused state"),
+            "{err:#}"
+        );
     }
 }

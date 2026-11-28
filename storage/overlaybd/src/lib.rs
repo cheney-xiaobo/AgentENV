@@ -1,3 +1,4 @@
+pub mod compact_metrics;
 pub mod backend;
 mod compression;
 pub mod config;

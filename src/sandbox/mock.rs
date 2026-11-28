@@ -23,6 +23,7 @@ use super::backend::{
 };
 use super::{FreshSandboxBuildSpec, SandboxCaptureError, SandboxLaunchConfig};
 use crate::sandbox::CustomExtensionParams;
+use crate::snapshot::repository::interfaces::CaptureDirective;
 use crate::snapshot::RunnableSnapshot;
 
 #[derive(Debug)]
@@ -35,6 +36,10 @@ impl PausedSandboxState for MockSnapshot {
 
     fn runtime_artifacts(&self) -> RuntimeArtifactSet {
         RuntimeArtifactSet::empty()
+    }
+
+    fn create_captured_snapshot(&self) -> Result<CapturedSandboxSnapshot> {
+        Ok(CapturedSandboxSnapshot::new(MockCapturedSnapshot))
     }
 }
 
@@ -299,7 +304,10 @@ impl SandboxBackend for MockSandboxBackend {
         self.behavior.apply_async(MockOperation::Resume).await
     }
 
-    async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+    async fn snapshot(
+        &mut self,
+        _directive: CaptureDirective,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         self.behavior
             .apply_capture_result(MockOperation::Snapshot)
             .await?;

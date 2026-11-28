@@ -41,19 +41,46 @@ use crate::snapshot::{
 pub(crate) struct OssSnapshotRepository {
     client: Arc<OssClient>,
     snapshot_image_storage: SnapshotImageStoragePolicy,
+    hash_memory_layer: bool,
     acr_exporter: AcrDiskImageExporter,
 }
 
 const MAX_ALIAS_BIND_ATTEMPTS: usize = 5;
 
+/// Static probe label sets. `StageProbe` requires `&'static str`, so the
+/// label family is selected by artifact kind rather than formatted.
+#[derive(Clone, Copy)]
+struct OssUploadProbes {
+    describe: &'static str,
+    upload: &'static str,
+    exists: &'static str,
+    put: &'static str,
+}
+
+const MEMORY_UPLOAD_PROBES: OssUploadProbes = OssUploadProbes {
+    describe: "publish.oss.mem.describe",
+    upload: "publish.oss.mem.upload",
+    exists: "publish.oss.mem.exists",
+    put: "publish.oss.mem.put",
+};
+
+const DISK_UPLOAD_PROBES: OssUploadProbes = OssUploadProbes {
+    describe: "publish.oss.rootfs.describe",
+    upload: "publish.oss.rootfs.upload",
+    exists: "publish.oss.rootfs.exists",
+    put: "publish.oss.rootfs.put",
+};
+
 impl OssSnapshotRepository {
     pub(crate) fn new(
         client: Arc<OssClient>,
         snapshot_image_storage: SnapshotImageStoragePolicy,
+        hash_memory_layer: bool,
     ) -> Self {
         Self {
             client,
             snapshot_image_storage,
+            hash_memory_layer,
             acr_exporter: AcrDiskImageExporter::new(),
         }
     }
@@ -148,6 +175,19 @@ fn fallback_to_object_storage_would_mix_sources(
 
 #[async_trait]
 impl SnapshotRepository for OssSnapshotRepository {
+    /// OSS keeps the memory layer local until publish, but asks capture to
+    /// hash it while writing so publish does not have to read it again.
+    fn capture_directive(
+        &self,
+        _id: &SnapshotId,
+    ) -> crate::snapshot::repository::interfaces::CaptureDirective {
+        if self.hash_memory_layer {
+            crate::snapshot::repository::interfaces::CaptureDirective::hash_only()
+        } else {
+            crate::snapshot::repository::interfaces::CaptureDirective::default()
+        }
+    }
+
     async fn create(&self, record: SnapshotRecord) -> RepositoryResult<SnapshotRecord> {
         if !matches!(record.source, SnapshotSource::Template { .. }) {
             return Err(RepositoryError::InvalidRequest {
@@ -195,6 +235,10 @@ impl SnapshotRepository for OssSnapshotRepository {
     ) -> RepositoryResult<SnapshotRecord> {
         let id = &metadata.id;
         let layout = self.layout(id);
+        let _p_total = crate::observability::stage_probe::StageProbe::start(
+            "publish.total",
+            format!("backend=oss id={id}"),
+        );
 
         // 0. Validate no duplicate drive ids.
         let mut drive_ids_set = HashSet::new();
@@ -227,24 +271,38 @@ impl SnapshotRepository for OssSnapshotRepository {
                 &metadata.context,
                 metadata.image_configs.rootfs_config(),
             );
-            let rootfs_outcome = self
-                .export_disk_image(
+            let rootfs_outcome = {
+                let _p = crate::observability::stage_probe::StageProbe::start(
+                    "publish.oss.rootfs_export",
+                    format!("id={id}"),
+                );
+                self.export_disk_image(
                     id,
                     DiskImageSubject::Rootfs,
                     &manifest.rootfs.image_config_path,
                     Some(rootfs_config),
                 )
-                .await?;
+                .await?
+            };
             if let Some(publication) = rootfs_outcome.publication.clone() {
                 disk_publications.push(publication);
             }
             let rootfs_layers = rootfs_outcome.layers;
 
-            let memory_layers = self
-                .derive_and_upload_memory_layers(&manifest.memory.image_config_path)
-                .await?;
+            let memory_layers = {
+                let _p = crate::observability::stage_probe::StageProbe::start(
+                    "publish.oss.memory",
+                    format!("id={id}"),
+                );
+                self.derive_and_upload_memory_layers(&manifest.memory.image_config_path, id)
+                    .await?
+            };
 
             // 2. Upload per-snapshot fixed artifacts.
+            let _p_fixed = crate::observability::stage_probe::StageProbe::start(
+                "publish.oss.fixed_artifacts",
+                format!("id={id}"),
+            );
             let vm_state_local_path = manifest.vm_state.path.as_path();
             self.client
                 .put_file(
@@ -275,11 +333,17 @@ impl SnapshotRepository for OssSnapshotRepository {
                 )
                 .await
                 .map_err(|e| RepositoryError::backend("write firecracker manifest to oss", e))?;
+            drop(_p_fixed);
 
             // 3. Export attached-drive disk images and derive their committed metadata.
-            let attached_drives = self
-                .export_attached_drives(id, &manifest, &mut disk_publications)
-                .await?;
+            let attached_drives = {
+                let _p = crate::observability::stage_probe::StageProbe::start(
+                    "publish.oss.attached_drives",
+                    format!("id={id}"),
+                );
+                self.export_attached_drives(id, &manifest, &mut disk_publications)
+                    .await?
+            };
 
             // 4. Construct committed CommittedSnapshot.
             let committed = CommittedSnapshot {
@@ -291,11 +355,18 @@ impl SnapshotRepository for OssSnapshotRepository {
                 custom_extension_params: metadata.custom_extension_params.clone(),
                 rootfs_layers,
                 attached_drives,
-                memory_layers,
+                memory_layers: memory_layers
+                    .into_iter()
+                    .map(OverlaybdLayerRef::Managed)
+                    .collect(),
                 disk_publications: disk_publications.clone(),
             };
 
             // 5. Bind alias (if present) with conflict detection.
+            let _p_commit = crate::observability::stage_probe::StageProbe::start(
+                "publish.oss.commit",
+                format!("id={id}"),
+            );
             if let Some(ref alias) = metadata.alias {
                 if let Err(e) = self.bind_alias(alias.as_ref(), id).await {
                     // Best-effort rollback. Content-addressed managed layers are intentionally left
@@ -307,14 +378,16 @@ impl SnapshotRepository for OssSnapshotRepository {
                 }
             }
 
-            self.write_committed_record(
+            let record = self.write_committed_record(
                 metadata.id.clone(),
                 metadata.alias.clone(),
                 metadata.resources,
                 committed,
                 metadata.source.clone(),
             )
-            .await
+            .await;
+            drop(_p_commit);
+            record
         }
         .await;
 
@@ -692,12 +765,13 @@ impl OssSnapshotRepository {
 
     async fn export_managed_disk_image(
         &self,
+        snapshot_id: &SnapshotId,
         image_config_path: &Path,
         artifact: OssUploadArtifact,
     ) -> RepositoryResult<DiskImageExportOutcome> {
         Ok(DiskImageExportOutcome {
             layers: self
-                .derive_and_upload_disk_image_layers(image_config_path, artifact)
+                .derive_and_upload_disk_image_layers(image_config_path, artifact, snapshot_id)
                 .await?,
             publication: None,
         })
@@ -707,7 +781,9 @@ impl OssSnapshotRepository {
         &self,
         image_config_path: &Path,
         artifact: OssUploadArtifact,
+        snapshot_id: &SnapshotId,
     ) -> RepositoryResult<Vec<OverlaybdLayerRef>> {
+        let ctx = format!("id={snapshot_id}");
         let image_config = load_overlaybd_image_config(image_config_path).map_err(|e| {
             RepositoryError::backend(
                 format!(
@@ -730,6 +806,8 @@ impl OssSnapshotRepository {
                             &layer.digest,
                             layer.size,
                             artifact,
+                            DISK_UPLOAD_PROBES,
+                            &ctx,
                         )
                         .await?;
                     layers.push(OverlaybdLayerRef::Managed(managed));
@@ -737,7 +815,12 @@ impl OssSnapshotRepository {
                 }
                 if crate::image::local_layer::rootfs_layer_is_runtime_generated_delta(layer_path) {
                     let managed = self
-                        .import_descriptorless_rootfs_layer(layer_path, artifact)
+                        .import_descriptorless_rootfs_layer(
+                            layer_path,
+                            artifact,
+                            DISK_UPLOAD_PROBES,
+                            &ctx,
+                        )
                         .await?;
                     layers.push(OverlaybdLayerRef::Managed(managed));
                     continue;
@@ -778,7 +861,13 @@ impl OssSnapshotRepository {
     async fn derive_and_upload_memory_layers(
         &self,
         mem_image_config_path: &Path,
+        snapshot_id: &SnapshotId,
     ) -> RepositoryResult<Vec<ManagedLayer>> {
+        let ctx = format!("id={snapshot_id}");
+        let _p_total = crate::observability::stage_probe::StageProbe::start(
+            "publish.oss.mem.total",
+            ctx.clone(),
+        );
         let image_config = load_overlaybd_image_config(mem_image_config_path).map_err(|e| {
             RepositoryError::backend(
                 format!(
@@ -791,6 +880,10 @@ impl OssSnapshotRepository {
 
         let mut layers = Vec::with_capacity(image_config.lowers.len());
         for (index, layer) in image_config.lowers.into_iter().enumerate() {
+            let _p_layer = crate::observability::stage_probe::StageProbe::start(
+                "publish.oss.mem.layer",
+                format!("id={snapshot_id} index={index}"),
+            );
             if layer.file.is_empty() {
                 let repo_blob_url = layer
                     .effective_repo_blob_url(&image_config.repo_blob_url)
@@ -816,14 +909,21 @@ impl OssSnapshotRepository {
                         &layer.digest,
                         layer.size,
                         OssUploadArtifact::MemoryLayer,
+                        MEMORY_UPLOAD_PROBES,
+                        &ctx,
                     )
                     .await?,
                 );
                 continue;
             }
             layers.push(
-                self.import_managed_layer_by_hash(layer_path, OssUploadArtifact::MemoryLayer)
-                    .await?,
+                self.import_managed_layer_by_hash(
+                    layer_path,
+                    OssUploadArtifact::MemoryLayer,
+                    MEMORY_UPLOAD_PROBES,
+                    &ctx,
+                )
+                .await?,
             );
         }
 
@@ -846,7 +946,7 @@ impl OssSnapshotRepository {
             SnapshotImageStoragePolicy::SourceRegistry
         ) {
             return self
-                .export_managed_disk_image(image_config_path, artifact)
+                .export_managed_disk_image(snapshot_id, image_config_path, artifact)
                 .await;
         }
         match self
@@ -871,7 +971,7 @@ impl OssSnapshotRepository {
                     reason = %feature,
                     "falling back to managed disk image layers"
                 );
-                self.export_managed_disk_image(image_config_path, artifact)
+                self.export_managed_disk_image(snapshot_id, image_config_path, artifact)
                     .await
             }
             result => result,
@@ -912,7 +1012,9 @@ impl OssSnapshotRepository {
             }
         }
         for layer in &committed.memory_layers {
-            digests.insert(layer.digest.clone());
+            if let OverlaybdLayerRef::Managed(managed) = layer {
+                digests.insert(managed.digest.clone());
+            }
         }
         for drive in &committed.attached_drives {
             let CommittedAttachedDrive::Overlaybd { layers, .. } = drive;
@@ -1135,6 +1237,8 @@ impl OssSnapshotRepository {
         &self,
         source: &Path,
         artifact: OssUploadArtifact,
+        probes: OssUploadProbes,
+        ctx: &str,
     ) -> RepositoryResult<ManagedLayer> {
         let canonical = std::fs::canonicalize(source).map_err(|e| {
             RepositoryError::backend(
@@ -1144,10 +1248,10 @@ impl OssSnapshotRepository {
         })?;
         if dense_export::should_dense_export_layer(&canonical) {
             return self
-                .import_sparse_overlaybd_layer_dense(&canonical, artifact)
+                .import_sparse_overlaybd_layer_dense(&canonical, artifact, probes, ctx)
                 .await;
         }
-        self.import_managed_layer_by_hash(&canonical, artifact)
+        self.import_managed_layer_by_hash(&canonical, artifact, probes, ctx)
             .await
     }
 
@@ -1155,6 +1259,8 @@ impl OssSnapshotRepository {
         &self,
         canonical: &Path,
         artifact: OssUploadArtifact,
+        probes: OssUploadProbes,
+        ctx: &str,
     ) -> RepositoryResult<ManagedLayer> {
         let dense_temp = tempfile::NamedTempFile::new().map_err(|e| {
             RepositoryError::backend(
@@ -1166,19 +1272,39 @@ impl OssSnapshotRepository {
             )
         })?;
         let dense_path = dense_temp.path().to_path_buf();
-        let descriptor = write_dense_overlaybd_layer_to_file(canonical, &dense_path)
-            .await
-            .map_err(|e| {
-                RepositoryError::backend(
-                    format!(
-                        "dense-export sparse overlaybd layer '{}'",
-                        canonical.display()
-                    ),
-                    e,
-                )
-            })?;
+        let descriptor = {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                "publish.oss.mem.export",
+                "",
+            );
+            write_dense_overlaybd_layer_to_file(canonical, &dense_path)
+                .await
+                .map_err(|e| {
+                    RepositoryError::backend(
+                        format!(
+                            "dense-export sparse overlaybd layer '{}'",
+                            canonical.display()
+                        ),
+                        e,
+                    )
+                })?
+        };
         let oss_key = OssSnapshotArtifactLayout::managed_layer_key(&descriptor.digest);
-        upload_managed_layer_if_missing(&self.client, &oss_key, &dense_path, artifact).await?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                probes.upload,
+                format!("{ctx} bytes={}", descriptor.size),
+            );
+            upload_managed_layer_if_missing(
+                &self.client,
+                &oss_key,
+                &dense_path,
+                artifact,
+                probes,
+                ctx,
+            )
+            .await?;
+        }
 
         Ok(ManagedLayer {
             digest: descriptor.digest,
@@ -1191,6 +1317,8 @@ impl OssSnapshotRepository {
         &self,
         source: &Path,
         artifact: OssUploadArtifact,
+        probes: OssUploadProbes,
+        ctx: &str,
     ) -> RepositoryResult<ManagedLayer> {
         let canonical = std::fs::canonicalize(source).map_err(|e| {
             RepositoryError::backend(
@@ -1198,16 +1326,39 @@ impl OssSnapshotRepository {
                 e,
             )
         })?;
-        let descriptor = crate::digest::FileDigest::describe(&canonical)
+        let descriptor = {
+            let _p = crate::observability::stage_probe::StageProbe::start(probes.describe, ctx);
+            // Hashing is CPU-bound and must not occupy an async worker: under
+            // concurrency that is what made describe grow super-linearly.
+            let hash_path = canonical.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::digest::FileDigest::describe_blocking(&hash_path)
+            })
             .await
+            .map_err(|e| RepositoryError::backend("describe task join", e))?
             .map_err(|e| {
                 RepositoryError::backend(
                     format!("describe managed layer '{}'", canonical.display()),
                     e,
                 )
-            })?;
+            })?
+        };
         let oss_key = OssSnapshotArtifactLayout::managed_layer_key(&descriptor.sha256);
-        upload_managed_layer_if_missing(&self.client, &oss_key, &canonical, artifact).await?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                probes.upload,
+                format!("{ctx} bytes={}", descriptor.size),
+            );
+            upload_managed_layer_if_missing(
+                &self.client,
+                &oss_key,
+                &canonical,
+                artifact,
+                probes,
+                ctx,
+            )
+            .await?;
+        }
 
         Ok(ManagedLayer {
             digest: descriptor.sha256,
@@ -1222,6 +1373,8 @@ impl OssSnapshotRepository {
         digest: &str,
         size: u64,
         artifact: OssUploadArtifact,
+        probes: OssUploadProbes,
+        ctx: &str,
     ) -> RepositoryResult<ManagedLayer> {
         let canonical = std::fs::canonicalize(source).map_err(|e| {
             RepositoryError::backend(
@@ -1252,13 +1405,74 @@ impl OssSnapshotRepository {
         // Descriptor-backed imports intentionally trust internally generated
         // content digests and only validate the cheap size invariant here.
         let oss_key = OssSnapshotArtifactLayout::managed_layer_key(digest);
-        upload_managed_layer_if_missing(&self.client, &oss_key, &canonical, artifact).await?;
+        {
+            let _p = crate::observability::stage_probe::StageProbe::start(
+                probes.upload,
+                format!("{ctx} bytes={size}"),
+            );
+            upload_managed_layer_if_missing(
+                &self.client,
+                &oss_key,
+                &canonical,
+                artifact,
+                probes,
+                ctx,
+            )
+            .await?;
+        }
 
         Ok(ManagedLayer {
             digest: digest.to_string(),
             size,
             uuid: overlaybd_layer_uuid(&canonical),
         })
+    }
+}
+
+#[async_trait]
+impl crate::snapshot::repository::backends::sharedfs::LayerStorage for OssSnapshotRepository {
+    async fn import_disk_base_layer(
+        &self,
+        source: &Path,
+        digest: &str,
+        size: u64,
+    ) -> RepositoryResult<ManagedLayer> {
+        self.import_managed_layer_with_descriptor(
+            source,
+            digest,
+            size,
+            OssUploadArtifact::RootfsLayer,
+            DISK_UPLOAD_PROBES,
+            "base=rootfs",
+        )
+        .await
+    }
+
+    async fn import_memory_base_layer(
+        &self,
+        source: &Path,
+        digest: &str,
+        size: u64,
+    ) -> RepositoryResult<ManagedLayer> {
+        self.import_managed_layer_with_descriptor(
+            source,
+            digest,
+            size,
+            OssUploadArtifact::MemoryLayer,
+            MEMORY_UPLOAD_PROBES,
+            "base=memory",
+        )
+        .await
+    }
+
+    fn managed_base_layer_config(&self, layer: &ManagedLayer) -> LayerConfig {
+        LayerConfig {
+            repo_blob_url: self.client.managed_layers_repo_blob_url(),
+            digest: layer.digest.clone(),
+            size: layer.size,
+            uuid: layer.uuid.clone().unwrap_or_default(),
+            ..Default::default()
+        }
     }
 }
 
@@ -1280,13 +1494,19 @@ async fn upload_managed_layer_if_missing(
     key: &str,
     canonical: &Path,
     artifact: OssUploadArtifact,
+    probes: OssUploadProbes,
+    ctx: &str,
 ) -> RepositoryResult<()> {
-    let already_exists = client
-        .exists(key)
-        .await
-        .map_err(|e| RepositoryError::backend("check managed layer existence", e))?;
+    let already_exists = {
+        let _p = crate::observability::stage_probe::StageProbe::start(probes.exists, ctx);
+        client
+            .exists(key)
+            .await
+            .map_err(|e| RepositoryError::backend("check managed layer existence", e))?
+    };
 
     if !already_exists {
+        let _p = crate::observability::stage_probe::StageProbe::start(probes.put, ctx);
         client
             .put_file(key, canonical, artifact)
             .await
@@ -1340,7 +1560,9 @@ fn validate_publish_manifest_image_configs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::SandboxResources;
     use object_store_operator::CredentialSource;
+    use std::path::PathBuf;
     use serde_json::json;
 
     fn write_test_image(path: &Path, value: serde_json::Value) {
@@ -1361,7 +1583,11 @@ mod tests {
             None,
         )
         .expect("oss client");
-        OssSnapshotRepository::new(Arc::new(client), SnapshotImageStoragePolicy::ObjectStorage)
+        OssSnapshotRepository::new(
+            Arc::new(client),
+            SnapshotImageStoragePolicy::ObjectStorage,
+            true,
+        )
     }
 
     #[test]
@@ -1497,8 +1723,9 @@ mod tests {
             }),
         );
 
+        let snapshot_id = SnapshotId::generate();
         let layers = test_repository()
-            .derive_and_upload_disk_image_layers(&image, OssUploadArtifact::RootfsLayer)
+            .derive_and_upload_disk_image_layers(&image, OssUploadArtifact::RootfsLayer, &snapshot_id)
             .await
             .expect("derive layers");
 
@@ -1528,14 +1755,15 @@ mod tests {
             size,
             uuid: None,
         };
-        let external = |digest: &str, size: u64| OverlaybdLayerRef::External(ExternalLayer {
-            digest: digest.to_string(),
-            repo_blob_url: "https://registry.example/v2/ns/image/blobs".to_string(),
-            size,
-        });
-        let managed_ref = |digest: &str, size: u64| {
-            OverlaybdLayerRef::Managed(managed(digest, size))
+        let external = |digest: &str, size: u64| {
+            OverlaybdLayerRef::External(ExternalLayer {
+                digest: digest.to_string(),
+                repo_blob_url: "https://registry.example/v2/ns/image/blobs".to_string(),
+                size,
+            })
         };
+        let managed_ref =
+            |digest: &str, size: u64| OverlaybdLayerRef::Managed(managed(digest, size));
 
         let committed = CommittedSnapshot {
             rootfs_layers: vec![
@@ -1543,7 +1771,10 @@ mod tests {
                 external("sha256:rootfs-ext", 1024),
                 managed_ref("sha256:rootfs-b", 8192),
             ],
-            memory_layers: vec![managed("sha256:mem-a", 512), managed("sha256:mem-b", 1024)],
+            memory_layers: vec![
+                managed_ref("sha256:mem-a", 512),
+                managed_ref("sha256:mem-b", 1024),
+            ],
             attached_drives: vec![CommittedAttachedDrive::Overlaybd {
                 drive_id: "drive-0".to_string(),
                 layers: vec![
@@ -1601,7 +1832,7 @@ mod tests {
         };
         let committed = CommittedSnapshot {
             rootfs_layers: vec![OverlaybdLayerRef::Managed(shared.clone())],
-            memory_layers: vec![shared.clone()],
+            memory_layers: vec![OverlaybdLayerRef::Managed(shared.clone())],
             attached_drives: vec![CommittedAttachedDrive::Overlaybd {
                 drive_id: "drive-0".to_string(),
                 layers: vec![OverlaybdLayerRef::Managed(shared)],

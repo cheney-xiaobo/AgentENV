@@ -815,6 +815,7 @@ fn create_launch_plan_with_resources(sandbox_id: SandboxId) -> LaunchPlan {
         SandboxLaunchConfig::default(),
         transitional_metadata,
         NewTimeout::Set(Duration::from_secs(15)),
+        false,
     )
 }
 
@@ -2092,29 +2093,32 @@ async fn capture_snapshot_without_runtime_handle_removes_sandbox_and_releases_me
 }
 
 #[tokio::test]
-async fn capture_snapshot_rejects_non_running_states() -> Result<()> {
+async fn capture_snapshot_from_paused_sandbox_succeeds() -> Result<()> {
     setup();
     let orchestrator = make_orchestrator().await;
     let created = orchestrator
         .create_sandbox(create_request(
             Some(60),
-            &[("team", "snapshot-invalid-state")],
+            &[("team", "snapshot-paused-capture")],
         ))
         .await?;
     let sandbox_id = created.id;
     orchestrator.pause_sandbox(sandbox_id).await?;
 
-    let err = orchestrator
+    let result = orchestrator
         .capture_snapshot(sandbox_id)
         .await
-        .expect_err("capture_snapshot should reject paused sandboxes");
-    assert!(matches!(
-        err,
-        OrchestratorError::InvalidSandboxState {
-            sandbox_id: id,
-            state: SandboxState::Paused,
-        } if id == sandbox_id
-    ));
+        .expect("paused sandbox should be capturable for migrate");
+
+    assert!(
+        result
+            .captured_snapshot
+            .downcast_ref::<crate::sandbox::mock::MockCapturedSnapshot>()
+            .is_some(),
+        "paused capture should build a snapshot from the persisted paused state"
+    );
+    // Capture must not resume the source sandbox.
+    assert_eq!(result.metadata.state, SandboxState::Paused);
 
     Ok(())
 }

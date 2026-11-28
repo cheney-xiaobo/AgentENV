@@ -22,6 +22,7 @@ use overlaybd::index_file::compact_to;
 use overlaybd::virtual_file::VirtualFile;
 use tracing::{debug, warn};
 
+use super::mirror::{MirrorFile, MirrorHandle, MirrorOutcome};
 use super::process_vm_reader::ProcessVmReader;
 use super::sandbox::managed_snapshot_base;
 use crate::cfg::ConfigManager;
@@ -565,13 +566,14 @@ async fn capture_live_overlaybd_snapshot(
 
 pub(super) async fn build_mem_snapshot_image_config(
     resume_mem_image_config_path: Option<&Path>,
-    new_layer_path: &Path,
+    layer_path_for_config: &Path,
+    descriptor: Option<&overlaybd::LayerDescriptor>,
     output_dir: &Path,
     memory_output: OverlaybdCompactOutput,
 ) -> Result<ImageConfig> {
     let inherited_image_config =
         load_existing_image_config(resume_mem_image_config_path, "memory snapshot")?;
-    let new_layer = local_layer_config(new_layer_path);
+    let new_layer = local_layer_config_with_descriptor(layer_path_for_config, descriptor);
     let lowers = rewrite_lowers_with_owned_runtime_suffix(
         inherited_image_config.lowers,
         output_dir,
@@ -646,13 +648,49 @@ async fn publish_memory_overlaybd_layer(
     output_path: &Path,
     mode: OverlaybdCompactOutput,
     concurrency: usize,
-) -> Result<()> {
+    mirror: Option<&Path>,
+    hash_memory_layer: bool,
+) -> Result<Option<MirrorOutcome>> {
     let lower_tmp = output_path.with_extension("commit.tmp");
+    let (output_file, mirror_handle): (Arc<dyn VirtualFile>, Option<MirrorHandle>) =
+        match (mirror, hash_memory_layer) {
+            (Some(remote), _) => {
+                let local: Arc<dyn VirtualFile> = Arc::new(
+                    LocalFile::new(&lower_tmp).with_context(|| {
+                        format!("create temp lower failed: {}", lower_tmp.display())
+                    })?,
+                );
+                let memory_config = &ConfigManager::global_config().memory_snapshot;
+                let (wrapped, handle) = MirrorFile::create(
+                    local,
+                    remote,
+                    memory_config.mirror_queue_depth,
+                    memory_config.mirror_fsync,
+                )?;
+                (wrapped, Some(handle))
+            }
+            (None, true) => {
+                let local: Arc<dyn VirtualFile> = Arc::new(
+                    LocalFile::new(&lower_tmp).with_context(|| {
+                        format!("create temp lower failed: {}", lower_tmp.display())
+                    })?,
+                );
+                let memory_config = &ConfigManager::global_config().memory_snapshot;
+                let (wrapped, handle) =
+                    MirrorFile::create_hash_only(local, memory_config.mirror_queue_depth)?;
+                (wrapped, Some(handle))
+            }
+            (None, false) => (
+                Arc::new(
+                    LocalFile::new(&lower_tmp).with_context(|| {
+                        format!("create temp lower failed: {}", lower_tmp.display())
+                    })?,
+                ),
+                None,
+            ),
+        };
+
     let build_result = async {
-        let output_file: Arc<dyn VirtualFile> = Arc::new(
-            LocalFile::new(&lower_tmp)
-                .with_context(|| format!("create temp lower failed: {}", lower_tmp.display()))?,
-        );
         let commit_args = create_commit_args(output_file, mode, concurrency).await?;
         compact_to(src_layers, mappings, virtual_size, commit_args)
             .await
@@ -669,13 +707,40 @@ async fn publish_memory_overlaybd_layer(
     }
     .await;
 
-    if build_result.is_err() {
+    if let Err(err) = build_result {
         let _ = tokio::fs::remove_file(&lower_tmp).await;
+        return Err(err);
     }
-    build_result
-}
 
-fn checked_i64_to_u64(value: i64, field: &str) -> Result<u64> {
+    let Some(handle) = mirror_handle else {
+        return Ok(None);
+    };
+    let hash_only = handle.is_hash_only();
+    let wait_label = if hash_only {
+        "capture.mem.hash.wait"
+    } else {
+        "capture.mem.mirror.wait"
+    };
+    let _p_wait = crate::observability::stage_probe::StageProbe::start(wait_label, "");
+    match handle.finish().await {
+        Ok(outcome) => Ok(Some(outcome)),
+        Err(err) => {
+            warn!(error = ?err, "memory layer side-channel failed; falling back to local publish");
+            crate::observability::stage_probe::emit(
+                if hash_only {
+                    "capture.mem.hash.fallback"
+                } else {
+                    "capture.mem.mirror.fallback"
+                },
+                1,
+                "",
+            );
+            Ok(None)
+        }
+    }
+}
+fn checked_i64_to_u64(
+    value: i64, field: &str) -> Result<u64> {
     u64::try_from(value).with_context(|| format!("{field} must be non-negative, got {value}"))
 }
 
@@ -765,7 +830,11 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
     dirty_ranges: &DirtyMemoryRanges,
     output_dir: &Path,
     mode: OverlaybdCompactOutput,
-) -> Result<(PathBuf, u64)> {
+    mirror: Option<&Path>,
+    hash_memory_layer: bool,
+) -> Result<(PathBuf, u64, Option<MirrorOutcome>)> {
+    overlaybd::compact_metrics::reset();
+
     tokio::fs::create_dir_all(output_dir)
         .await
         .with_context(|| format!("create mem overlaybd dir: {}", output_dir.display()))?;
@@ -774,18 +843,26 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
     let (mappings, memory_size) = dirty_ranges_to_segment_mappings(dirty_ranges)?;
     let source_file: Arc<dyn VirtualFile> = Arc::new(ProcessVmReader::new(firecracker_pid));
     let src_layers = vec![source_file];
-    publish_memory_overlaybd_layer(
+    let mirror_outcome = publish_memory_overlaybd_layer(
         &src_layers,
         &mappings,
         memory_size,
         &data_path,
         mode,
         DIRECT_MEMORY_SNAPSHOT_COMPACTION_CONCURRENCY,
+        mirror,
+        hash_memory_layer,
     )
     .await
     .context("compact dirty memory ranges as overlaybd layer")?;
 
-    Ok((data_path, memory_size))
+    let (read_ns, compress_ns, write_ns) = overlaybd::compact_metrics::snapshot();
+    let ctx = format!("bytes={memory_size}");
+    crate::observability::stage_probe::emit("capture.mem.read", read_ns / 1000, ctx.clone());
+    crate::observability::stage_probe::emit("capture.mem.compress", compress_ns / 1000, ctx.clone());
+    crate::observability::stage_probe::emit("capture.mem.local_write", write_ns / 1000, ctx);
+
+    Ok((data_path, memory_size, mirror_outcome))
 }
 
 #[cfg(test)]
@@ -890,16 +967,25 @@ mod tests {
         );
     }
 
+    fn canonical_or_raw(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
     #[test]
     fn split_runtime_suffix_preserves_stable_lowers() {
+        // Resolve symlinked roots the same way canonicalized_runtime_owned_roots()
+        // does; otherwise /var/lib/aenv/... never matches the canonical /home/aenv/...
         let config = ConfigManager::global_config();
-        let snapshot_store_root = config
-            .backend
-            .posix_fs
-            .as_ref()
-            .map(|posix_fs| posix_fs.snapshot_store.clone())
-            .unwrap_or_else(|| std::env::temp_dir().join("test_snapshot_store"));
-        let persisted_sandbox_store_root = config.orchestrator.persisted_sandbox_store_path.clone();
+        let snapshot_store_root = canonical_or_raw(
+            &config
+                .backend
+                .posix_fs
+                .as_ref()
+                .map(|posix_fs| posix_fs.snapshot_store.clone())
+                .unwrap_or_else(|| std::env::temp_dir().join("test_snapshot_store")),
+        );
+        let persisted_sandbox_store_root =
+            canonical_or_raw(&config.orchestrator.persisted_sandbox_store_path);
         let snapshot_store_lower = snapshot_store_root
             .join("managed-layers")
             .join("sha256_base.overlaybd.commit");
@@ -909,7 +995,8 @@ mod tests {
             .join("1700000000000")
             .join("rootfs")
             .join("snapshot.commit");
-        let managed_base_lower = managed_snapshot_base().join("sandbox/1700000000001/mem.commit");
+        let managed_base_lower =
+            canonical_or_raw(&managed_snapshot_base()).join("sandbox/1700000000001/mem.commit");
         let lowers = vec![
             LayerConfig {
                 file: String::new(),
@@ -1205,6 +1292,7 @@ mod tests {
         let image_config = build_mem_snapshot_image_config(
             Some(&parent_config_path),
             &new_layer,
+            None,
             temp.path(),
             OverlaybdCompactOutput::Raw,
         )
@@ -1265,9 +1353,12 @@ mod tests {
             &output,
             OverlaybdCompactOutput::Raw,
             1,
+            None,
+            false,
         )
         .await
-        .expect_err("copy failure should be returned");
+        .err()
+        .expect("copy failure should be returned");
 
         assert!(!lower_tmp.exists());
         assert_eq!(

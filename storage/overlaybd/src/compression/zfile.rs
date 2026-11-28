@@ -1472,6 +1472,7 @@ fn compress_segment(
     max_compressed_block_size: usize,
     gen_crc: bool,
 ) -> Result<CompressedSegment> {
+    let _t_compress = std::time::Instant::now();
     ensure!(block_size != 0, "block_size must be > 0");
     ensure!(
         source.len().is_multiple_of(block_size),
@@ -1506,10 +1507,12 @@ fn compress_segment(
     }
     bytes.truncate(output_offset);
 
-    Ok(CompressedSegment {
+    let segment = CompressedSegment {
         bytes,
         block_lengths,
-    })
+    };
+    crate::compact_metrics::add_compress(_t_compress.elapsed());
+    Ok(segment)
 }
 
 /// One segment of full blocks handed to a persistent compression worker.
@@ -1751,12 +1754,14 @@ impl ZFileBuilder {
             self.opt.verify != 0,
         )?;
 
+        let _t_write = std::time::Instant::now();
         write_all_at(
             self.dest.as_ref(),
             &self.compressed_data[..compressed_len],
             self.moffset,
         )
         .await?;
+        crate::compact_metrics::add_write(_t_write.elapsed());
         self.block_len.push(
             u32::try_from(compressed_len)
                 .context("compressed_len cannot fit in u32 jump table entry")?,
@@ -1797,12 +1802,14 @@ impl ZFileBuilder {
         } else {
             None
         };
+        let _t_write = std::time::Instant::now();
         if let Some(local) = local_dest {
             let written = local.write_at_sync_pwrite(self.moffset, &batch.bytes)?;
             ensure!(written == batch.bytes.len(), "short sync pwrite");
         } else {
             write_all_at(self.dest.as_ref(), &batch.bytes, self.moffset).await?;
         }
+        crate::compact_metrics::add_write(_t_write.elapsed());
         self.block_len.extend(batch.block_lengths);
         self.moffset = next_offset;
         Ok(())
